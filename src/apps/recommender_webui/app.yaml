@@ -1,0 +1,31 @@
+command:
+  - "gunicorn"
+  - "app:server"
+  - "-w"
+  - "2"
+  - "--threads"
+  - "4"
+  - "-b"
+  - "0.0.0.0:8000"
+
+env:
+  # Enforce fail-closed Databricks Workspace user authentication via X-Forwarded-Email / X-Forwarded-User headers.
+  - name: REQUIRE_DATABRICKS_USER_AUTH
+    value: "true"
+  # Enable interactive dev test-event trigger bar (set to "false" in prod for strictly read-only inspection).
+  - name: ENABLE_TEST_EVENT_TRIGGER
+    value: "true"
+  - name: USE_MOCK_BACKEND
+    value: "false"
+  - name: PRODUCT_IMAGES_VOLUME_PATH
+    value: "/Volumes/recommender_dev/gold/product_images"
+  - name: PGDATABASE
+    value: "databricks_postgres"
+  - name: PGHOST
+    valueFrom: "database"
+
+resources:
+  - name: "database"
+    database:
+      branch: "projects/recommender-oltp-dev/branches/production"
+      database: "databricks_postgres"

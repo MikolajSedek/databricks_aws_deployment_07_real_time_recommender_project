@@ -1,0 +1,94 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "databricks_realtime_recommender"
+version = "0.1.0"
+description = "Enterprise Real-Time E-Commerce Recommender on Databricks AWS (Zerobus, MLflow 3 + LightGBM, Visual Embeddings, Lakeflow SDP, transformWithState, Lakebase & Private Dash App)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "click>=8.1.7",
+    "databricks-sdk>=0.40.0",
+    "lightgbm>=4.5.0",
+    "loguru>=0.7.3",
+    "matplotlib>=3.9.0",
+    "mlflow>=3.5.1",
+    "numpy>=1.26.0,<3.0.0",
+    "optuna>=4.1.0",
+    "pandas>=2.0.0,<3.0.0",
+    "pandas-stubs~=2.3.3",
+    "pillow>=11.0.0",
+    "psycopg[binary,pool]>=3.2.0",
+    "pyarrow>=18.0.0",
+    "pydantic>=2.10.0",
+    "scikit-learn>=1.5.0",
+    "shap>=0.46.0",
+]
+
+[project.optional-dependencies]
+app = [
+    "dash>=2.18.1",
+    "dash-bootstrap-components>=1.6.0",
+    "gunicorn>=23.0.0",
+    "psycopg[binary,pool]>=3.2.0",
+]
+vision = [
+    "faiss-cpu>=1.9.0",
+    "torch>=2.5.0",
+    "transformers>=4.46.0",
+]
+dev = [
+    "bandit>=1.8.0",
+    "black>=24.10.0",
+    "codespell>=2.4.0",
+    "detect-secrets>=1.5.0",
+    "interrogate>=1.7.0",
+    "mypy>=1.14.0",
+    "pre-commit>=4.0.0",
+    "pydocstyle>=6.3.0",
+    "pyspark>=4.0.0",
+    "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    "pytest-mock>=3.14.0",
+    "pytest-xdist>=3.6.0",
+    "ruff>=0.9.0",
+    "yamllint>=1.35.0",
+]
+
+[project.scripts]
+bootstrap-catalog-and-backfill = "src.python.pipelines.bootstrap_catalog_and_backfill:main"
+compute-visual-embeddings = "src.python.pipelines.compute_visual_embeddings:main"
+train-similarity-and-ranker = "src.python.pipelines.train_similarity_and_ranker:main"
+run-realtime-carousel-stream = "src.python.pipelines.run_realtime_carousel_stream:main"
+run-zerobus-traffic-producer = "src.python.pipelines.run_zerobus_traffic_producer:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.black]
+line-length = 120
+target-version = ["py311"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.interrogate]
+ignore-init-method = true
+ignore-init-module = true
+fail-under = 95

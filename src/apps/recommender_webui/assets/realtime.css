@@ -1,0 +1,74 @@
+/* Real-time recommendation change highlight, carousel strip, and rank-delta badge styling. */
+
+@keyframes carouselPulseGlow {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.65);
+    border-color: #10b981;
+  }
+  70% {
+    box-shadow: 0 0 0 12px rgba(16, 185, 129, 0);
+    border-color: #34d399;
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+    border-color: #dee2e6;
+  }
+}
+
+.card-just-updated {
+  border: 2px solid #10b981 !important;
+  animation: carouselPulseGlow 2s ease-out 2;
+}
+
+.carousel-strip {
+  display: flex;
+  flex-direction: row;
+  gap: 0.75rem;
+  overflow-x: auto;
+  padding-bottom: 0.5rem;
+  scroll-snap-type: x proximity;
+}
+
+.carousel-item-card {
+  min-width: 210px;
+  max-width: 210px;
+  flex: 0 0 auto;
+  scroll-snap-align: start;
+}
+
+.events-scroll-panel {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.badge-delta-new {
+  background-color: #10b981 !important;
+  color: #ffffff !important;
+}
+
+.badge-delta-up {
+  background-color: #0d9488 !important;
+  color: #ffffff !important;
+}
+
+.badge-delta-down {
+  background-color: #d97706 !important;
+  color: #ffffff !important;
+}
+
+.thumb-sm {
+  width: 44px;
+  height: 44px;
+  object-fit: contain;
+  border-radius: 6px;
+  background-color: #ffffff;
+  border: 1px solid #e2e8f0;
+}
+
+.thumb-carousel {
+  width: 100%;
+  height: 120px;
+  object-fit: contain;
+  background-color: #ffffff;
+  border-bottom: 1px solid #f1f5f9;
+}

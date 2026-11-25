@@ -1,0 +1,199 @@
+"""Pure Pillow 3x3 Gemini contact-sheet slicer, center-cropper, WebP optimizer, and studio fallback renderer."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageChops, ImageDraw
+
+from src.python.modules.ingestion.catalog_generator import render_fallback_product_svg
+
+
+@dataclass(frozen=True)
+class GridSliceSummary:
+    """Immutable summary of a full catalog thumbnail slicing and fallback generation run."""
+
+    grids_sliced: int
+    webp_from_grids: int
+    webp_fallback_cards: int
+    svg_fallback_cards: int
+    total_products: int
+
+
+def _center_tile_on_white_canvas(tile: Image.Image, tile_size: int) -> Image.Image:
+    """Trim uniform near-white borders and center the subject cleanly on a square #FFFFFF canvas."""
+    rgb_tile = tile.convert("RGB")
+    white_bg = Image.new("RGB", rgb_tile.size, (255, 255, 255))
+    diff = ImageChops.difference(rgb_tile, white_bg).convert("L")
+    # Threshold out faint compression noise (<14) while preserving subtle shadows and subject edges
+    mask = diff.point(lambda px: 255 if px > 14 else 0)
+    bbox = mask.getbbox()
+    cropped = rgb_tile.crop(bbox) if bbox else rgb_tile
+
+    target_inner = max(16, int(tile_size * 0.88))
+    cropped.thumbnail((target_inner, target_inner), Image.Resampling.LANCZOS)
+
+    canvas = Image.new("RGB", (tile_size, tile_size), (255, 255, 255))
+    offset_x = (tile_size - cropped.width) // 2
+    offset_y = (tile_size - cropped.height) // 2
+    canvas.paste(cropped, (offset_x, offset_y))
+    return canvas
+
+
+def slice_grid_image_to_webp(
+    grid_image_path: Path,
+    product_ids: list[str],
+    output_dir: Path,
+    tile_size: int = 256,
+    inset_margin_ratio: float = 0.03,
+    webp_quality: int = 85,
+) -> list[Path]:
+    """Slice a single 3x3 square contact sheet into 9 centered WebP product thumbnails."""
+    if len(product_ids) != 9:
+        raise ValueError(f"A 3x3 contact sheet requires exactly 9 product_ids, got {len(product_ids)}.")
+    if not 0.0 <= inset_margin_ratio < 0.25:
+        raise ValueError(f"inset_margin_ratio must be in [0.0, 0.25), got {inset_margin_ratio}.")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    written_paths: list[Path] = []
+
+    with Image.open(grid_image_path) as raw_img:
+        img = raw_img.convert("RGB")
+        width, height = img.size
+        cell_w = width / 3.0
+        cell_h = height / 3.0
+        inset_x = cell_w * inset_margin_ratio
+        inset_y = cell_h * inset_margin_ratio
+
+        for idx, product_id in enumerate(product_ids):
+            row = idx // 3
+            col = idx % 3
+            left = int(round(col * cell_w + inset_x))
+            top = int(round(row * cell_h + inset_y))
+            right = int(round((col + 1) * cell_w - inset_x))
+            bottom = int(round((row + 1) * cell_h - inset_y))
+
+            tile = img.crop((left, top, right, bottom))
+            centered = _center_tile_on_white_canvas(tile, tile_size=tile_size)
+            out_path = output_dir / f"{product_id}.webp"
+            centered.save(out_path, format="WEBP", quality=webp_quality, method=6)
+            written_paths.append(out_path)
+
+    return written_paths
+
+
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    """Convert `#RRGGBB` hex string to an RGB 3-tuple with safe fallback."""
+    cleaned = hex_color.strip().lstrip("#")
+    if len(cleaned) != 6:
+        return (30, 58, 95)
+    try:
+        return (int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
+    except ValueError:
+        return (30, 58, 95)
+
+
+def render_fallback_product_webp(
+    product: dict[str, Any],
+    output_path: Path,
+    tile_size: int = 256,
+    webp_quality: int = 85,
+) -> Path:
+    """Render a crisp deterministic 256x256 studio card WebP thumbnail when a Gemini grid is not yet present."""
+    accent_rgb = _hex_to_rgb(str(product.get("color_palette_hex", "#1E3A5F")))
+    soft_tint = tuple(int(255 - (255 - ch) * 0.14) for ch in accent_rgb)
+
+    img = Image.new("RGB", (tile_size, tile_size), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    margin = int(tile_size * 0.05)
+    panel_bottom = int(tile_size * 0.62)
+    draw.rounded_rectangle(
+        [margin, margin, tile_size - margin, panel_bottom],
+        radius=16,
+        fill=soft_tint,
+        outline=accent_rgb,
+        width=2,
+    )
+
+    cx = tile_size // 2
+    cy = int(tile_size * 0.33)
+    radius = int(tile_size * 0.16)
+    draw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=accent_rgb)
+
+    sku = str(product.get("product_id", "PRD-000"))
+    subcat = str(product.get("subcategory", "Catalog")).replace("_", " ")
+    name = str(product.get("product_name", "Item"))
+    short_name = name if len(name) <= 30 else f"{name[:27]}..."
+    price_str = f"${float(product.get('unit_price_usd', 0.0)):.2f}"
+
+    draw.text((cx, cy), sku, fill=(255, 255, 255), anchor="mm")
+    draw.text((cx, int(tile_size * 0.72)), subcat[:32], fill=(100, 116, 139), anchor="mm")
+    draw.text((cx, int(tile_size * 0.82)), short_name, fill=(15, 23, 42), anchor="mm")
+    draw.text((cx, int(tile_size * 0.91)), price_str, fill=accent_rgb, anchor="mm")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(output_path, format="WEBP", quality=webp_quality, method=6)
+    return output_path
+
+
+def process_catalog_grids_and_fallbacks(
+    manifest_path: Path,
+    raw_grids_dir: Path,
+    output_dir: Path,
+    tile_size: int = 256,
+    inset_margin_ratio: float = 0.03,
+    write_svg_fallback: bool = True,
+) -> GridSliceSummary:
+    """Slice all available 3x3 raw grid PNG/WebP/JPG sheets and render studio fallbacks for missing grids."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    products_by_id = {p["product_id"]: p for p in manifest["products"]}
+    grids: list[dict[str, Any]] = manifest["grids"]
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    grids_sliced = 0
+    webp_from_grids = 0
+    webp_fallback_cards = 0
+    svg_fallback_cards = 0
+
+    for grid in grids:
+        sheet_name = str(grid["grid_sheet_name"])
+        product_ids = list(grid["product_ids"])
+        candidate_file = next(
+            (
+                raw_grids_dir / f"{sheet_name}{ext}"
+                for ext in (".png", ".webp", ".jpg", ".jpeg")
+                if (raw_grids_dir / f"{sheet_name}{ext}").exists()
+            ),
+            None,
+        )
+
+        if candidate_file is not None:
+            slice_grid_image_to_webp(
+                grid_image_path=candidate_file,
+                product_ids=product_ids,
+                output_dir=output_dir,
+                tile_size=tile_size,
+                inset_margin_ratio=inset_margin_ratio,
+            )
+            grids_sliced += 1
+            webp_from_grids += len(product_ids)
+        else:
+            for pid in product_ids:
+                product = products_by_id[pid]
+                render_fallback_product_webp(product, output_dir / f"{pid}.webp", tile_size=tile_size)
+                webp_fallback_cards += 1
+                if write_svg_fallback:
+                    (output_dir / f"{pid}.svg").write_text(render_fallback_product_svg(product), encoding="utf-8")
+                    svg_fallback_cards += 1
+
+    return GridSliceSummary(
+        grids_sliced=grids_sliced,
+        webp_from_grids=webp_from_grids,
+        webp_fallback_cards=webp_fallback_cards,
+        svg_fallback_cards=svg_fallback_cards,
+        total_products=len(products_by_id),
+    )

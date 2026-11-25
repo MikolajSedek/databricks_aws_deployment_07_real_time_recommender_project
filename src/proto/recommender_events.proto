@@ -1,0 +1,50 @@
+syntax = "proto3";
+package recommender.v1;
+
+import "buf/validate/validate.proto";
+
+// Single self-contained root message required by Databricks Zerobus Ingest FileDescriptorSet resolution.
+// All nested enums and sub-messages MUST be declared inside UserInteractionEvent.
+message UserInteractionEvent {
+  // Nested enum kept for IDE/client documentation; wire field event_type is a validated string
+  // so Unity Catalog Delta lands human-readable string event names rather than opaque integers.
+  enum EventType {
+    EVENT_TYPE_UNSPECIFIED = 0;
+    PRODUCT_SEARCH = 1;
+    PRODUCT_CLICK = 2;
+    PRODUCT_ADD_TO_WISHLIST = 3;
+    PRODUCT_ADDED_TO_CART = 4;
+    PRODUCT_PURCHASE_STARTED = 5;
+    PRODUCT_PURCHASED = 6;
+  }
+
+  message DeviceContext {
+    string channel = 1;       // WEB_DESKTOP, MOBILE_IOS, MOBILE_ANDROID, WEBUI_TEST_TRIGGER
+    string geo_country = 2;   // US, UK, DE, PL, FR
+    string triggered_by = 3;  // Empty for simulator; X-Forwarded-Email for dev WebUI test trigger
+  }
+
+  string event_id = 1;
+  string user_id = 2;
+  string session_id = 3;
+  string product_id = 4;
+  string category = 5;
+  string subcategory = 6;
+
+  string event_type = 7 [(buf.validate.field).string = {
+    in: [
+      "PRODUCT_SEARCH",
+      "PRODUCT_CLICK",
+      "PRODUCT_ADD_TO_WISHLIST",
+      "PRODUCT_ADDED_TO_CART",
+      "PRODUCT_PURCHASE_STARTED",
+      "PRODUCT_PURCHASED"
+    ]
+  }];
+
+  string search_query = 8;
+  double unit_price_usd = 9;
+  DeviceContext device = 10;
+  int64 event_timestamp_ms = 11;
+  string event_date = 12;     // YYYY-MM-DD for Delta Liquid Clustering
+}
