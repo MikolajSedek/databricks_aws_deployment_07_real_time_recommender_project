@@ -30,6 +30,20 @@ _TIER_LABELS: dict[str, tuple[str, str]] = {
     "DEMOGRAPHIC_GLOBAL_BESTSELLER": ("Tier 4: Demographic Bestseller", "secondary"),
 }
 
+_PRICE_TIER_COLORS: dict[str, str] = {
+    "BUDGET": "success",
+    "MID_RANGE": "info",
+    "PREMIUM": "warning",
+    "LUXURY": "dark",
+}
+
+# App constants and configurable timing/limit defaults
+DEFAULT_POLL_INTERVAL_MS: int = 2000  # Interval in milliseconds for WebUI client polling
+DEFAULT_IMAGE_CACHE_MAX_AGE_SEC: int = 3600  # Browser cache duration for product thumbnail images
+DEFAULT_MAX_DROPDOWN_USERS: int = 2000  # Maximum user personas loaded into inspection dropdown
+DEFAULT_MAX_DROPDOWN_PRODUCTS: int = 360  # Maximum catalog products loaded into dev event trigger selector
+DEFAULT_MAX_ACTIVE_USER_INSPECTIONS: int = 10  # Maximum active user cards displayed simultaneously
+
 
 def _format_freshness_label(updated_at: datetime, now_utc: datetime) -> tuple[str, bool]:
     """Return human-readable age text and True when updated within the last 10 seconds."""
@@ -42,7 +56,7 @@ def _format_freshness_label(updated_at: datetime, now_utc: datetime) -> tuple[st
     return f"Updated {delta_s // 3600}h ago", False
 
 
-def _render_rank_delta_badge(item: CarouselRecommendation) -> html.Span | None:
+def _render_rank_delta_badge(item: CarouselRecommendation) -> dbc.Badge | None:
     """Render inline real-time movement badge (`NEW`, `▲ +N`, `▼ -N`) or omit when unchanged."""
     if item.is_new:
         return dbc.Badge("NEW", className="badge-delta-new ms-1", pill=True)
@@ -58,6 +72,8 @@ def _render_event_row(event: UserEventCard, is_latest_trigger: bool) -> dbc.List
     badge_color = _EVENT_BADGE_COLORS.get(event.event_type, "secondary")
     text_color = "dark" if badge_color == "light" else "white"
     ts_label = event.event_timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
+    price_tier_color = _PRICE_TIER_COLORS.get(event.price_category, "secondary")
+    brand_prefix = f"{event.brand} · " if event.brand else ""
 
     return dbc.ListGroupItem(
         dbc.Row(
@@ -82,8 +98,27 @@ def _render_event_row(event: UserEventCard, is_latest_trigger: bool) -> dbc.List
                             className="d-flex align-items-center flex-wrap",
                         ),
                         html.Div(
-                            f"{event.category} / {event.subcategory} · {ts_label}",
-                            className="text-muted",
+                            [
+                                html.Span(
+                                    f"{brand_prefix}{event.category} / {event.subcategory} · "
+                                    f"${event.unit_price_usd:.2f} · {ts_label}",
+                                    className="text-muted me-1",
+                                ),
+                                dbc.Badge(
+                                    event.price_category.replace("_", " "),
+                                    color=price_tier_color,
+                                    className="me-1",
+                                    style={"fontSize": "0.62rem"},
+                                ),
+                                dbc.Badge(
+                                    f"{event.target_gender} · {event.target_age_group}",
+                                    color="light",
+                                    text_color="dark",
+                                    className="border",
+                                    style={"fontSize": "0.62rem"},
+                                ),
+                            ],
+                            className="d-flex align-items-center flex-wrap gap-1",
                             style={"fontSize": "0.75rem"},
                         ),
                         html.Div(
@@ -117,7 +152,10 @@ def _render_event_row(event: UserEventCard, is_latest_trigger: bool) -> dbc.List
 def _render_carousel_item_card(item: CarouselRecommendation) -> dbc.Card:
     """Render a single ranked recommendation card inside the 10-item horizontal carousel."""
     tier_text, tier_color = _TIER_LABELS.get(item.provenance_tier, (item.provenance_tier, "secondary"))
+    price_tier_color = _PRICE_TIER_COLORS.get(item.price_category, "secondary")
     delta_badge = _render_rank_delta_badge(item)
+    subcat_label = item.subcategory.replace("_", " ")
+    brand_subcat = f"{item.brand} · {subcat_label}" if item.brand else subcat_label
 
     return dbc.Card(
         [
@@ -134,9 +172,26 @@ def _render_carousel_item_card(item: CarouselRecommendation) -> dbc.Card:
                 [
                     html.Div(item.product_name, className="fw-semibold small", title=item.product_name),
                     html.Div(
-                        item.subcategory.replace("_", " "),
+                        brand_subcat,
                         className="text-muted",
                         style={"fontSize": "0.72rem"},
+                    ),
+                    html.Div(
+                        [
+                            dbc.Badge(
+                                item.price_category.replace("_", " "),
+                                color=price_tier_color,
+                                style={"fontSize": "0.62rem"},
+                            ),
+                            dbc.Badge(
+                                f"{item.target_gender} · {item.target_age_group}",
+                                color="light",
+                                text_color="dark",
+                                className="border",
+                                style={"fontSize": "0.62rem"},
+                            ),
+                        ],
+                        className="d-flex flex-wrap gap-1 mt-1",
                     ),
                     html.P(
                         item.product_description,
@@ -159,6 +214,122 @@ def _render_carousel_item_card(item: CarouselRecommendation) -> dbc.Card:
     )
 
 
+def _render_inspection_card_header(
+    snapshot: UserRealtimeSnapshot,
+    freshness_text: str,
+    is_hot: bool,
+    just_updated: bool,
+) -> dbc.CardHeader:
+    """Render card header displaying user persona attributes and freshness/exclusion stats."""
+    uid = snapshot.profile.user_id
+    return dbc.CardHeader(
+        dbc.Row(
+            [
+                dbc.Col(
+                    [
+                        html.Span(uid, className="fw-bold me-2"),
+                        dbc.Badge(snapshot.profile.gender, color="secondary", className="me-1"),
+                        dbc.Badge(snapshot.profile.age_group, color="secondary", className="me-1"),
+                        dbc.Badge(snapshot.profile.persona_segment, color="info", className="me-1"),
+                        dbc.Badge(f"Budget: {snapshot.profile.budget_tier}", color="dark", className="me-1"),
+                    ],
+                    md=7,
+                ),
+                dbc.Col(
+                    [
+                        dbc.Badge(f"v{snapshot.carousel_version}", color="primary", className="me-1", pill=True),
+                        dbc.Badge(
+                            freshness_text,
+                            color="success" if (is_hot or just_updated) else "secondary",
+                            className="me-2",
+                            pill=True,
+                        ),
+                        dbc.Badge(
+                            f"Excl 30m: {snapshot.excluded_30m_count} | "
+                            f"Cart/WL: {snapshot.excluded_cart_wishlist_count} | "
+                            f"90d Bought: {snapshot.excluded_90d_purchased_count}",
+                            color="light",
+                            text_color="dark",
+                            className="border",
+                        ),
+                    ],
+                    md=5,
+                    className="text-md-end",
+                ),
+            ],
+            className="align-items-center g-1",
+        )
+    )
+
+
+def _render_dev_trigger_footer(
+    uid: str,
+    default_pid: str | None,
+    product_options: list[dict[str, str]],
+    trigger_feedback: str | None,
+) -> dbc.CardFooter:
+    """Render interactive event simulation footer allowing real-time event triggers for dev testing."""
+    return dbc.CardFooter(
+        [
+            dbc.Row(
+                [
+                    dbc.Col(
+                        dcc.Dropdown(
+                            id={"type": "trigger-product", "user_id": uid},
+                            options=product_options,
+                            value=default_pid,
+                            clearable=False,
+                            placeholder="Select SKU to simulate event...",
+                            style={"fontSize": "0.85rem"},
+                        ),
+                        md=5,
+                    ),
+                    dbc.Col(
+                        dbc.ButtonGroup(
+                            [
+                                dbc.Button(
+                                    "Click (+15)",
+                                    id={"type": "trigger-btn", "user_id": uid, "event_type": "PRODUCT_CLICK"},
+                                    color="secondary",
+                                    size="sm",
+                                ),
+                                dbc.Button(
+                                    "Wishlist (+35)",
+                                    id={"type": "trigger-btn", "user_id": uid, "event_type": "PRODUCT_ADD_TO_WISHLIST"},
+                                    color="warning",
+                                    size="sm",
+                                ),
+                                dbc.Button(
+                                    "Add to Cart (+50)",
+                                    id={"type": "trigger-btn", "user_id": uid, "event_type": "PRODUCT_ADDED_TO_CART"},
+                                    color="primary",
+                                    size="sm",
+                                ),
+                                dbc.Button(
+                                    "Purchase (+100)",
+                                    id={"type": "trigger-btn", "user_id": uid, "event_type": "PRODUCT_PURCHASED"},
+                                    color="success",
+                                    size="sm",
+                                ),
+                            ],
+                            size="sm",
+                        ),
+                        md=7,
+                        className="d-flex align-items-center justify-content-md-end flex-wrap gap-1",
+                    ),
+                ],
+                className="align-items-center g-2",
+            ),
+            (
+                dbc.Alert(trigger_feedback, color="success", className="mt-2 mb-0 py-1 px-2 small")
+                if trigger_feedback
+                else None
+            ),
+        ],
+        className="bg-light",
+    )
+
+
 def render_user_inspection_card(
     snapshot: UserRealtimeSnapshot,
     *,
@@ -177,120 +348,13 @@ def render_user_inspection_card(
         if snapshot.carousel
         else (product_options[0]["value"] if product_options else None)
     )
-
-    trigger_bar = None
-    if enable_dev_trigger:
-        trigger_bar = dbc.CardFooter(
-            [
-                dbc.Row(
-                    [
-                        dbc.Col(
-                            dcc.Dropdown(
-                                id={"type": "trigger-product", "user_id": uid},
-                                options=product_options,
-                                value=default_pid,
-                                clearable=False,
-                                placeholder="Select SKU to simulate event...",
-                                style={"fontSize": "0.85rem"},
-                            ),
-                            md=5,
-                        ),
-                        dbc.Col(
-                            dbc.ButtonGroup(
-                                [
-                                    dbc.Button(
-                                        "Click (+15)",
-                                        id={"type": "trigger-btn", "user_id": uid, "event_type": "PRODUCT_CLICK"},
-                                        color="secondary",
-                                        size="sm",
-                                    ),
-                                    dbc.Button(
-                                        "Wishlist (+35)",
-                                        id={
-                                            "type": "trigger-btn",
-                                            "user_id": uid,
-                                            "event_type": "PRODUCT_ADD_TO_WISHLIST",
-                                        },
-                                        color="warning",
-                                        size="sm",
-                                    ),
-                                    dbc.Button(
-                                        "Add to Cart (+50)",
-                                        id={
-                                            "type": "trigger-btn",
-                                            "user_id": uid,
-                                            "event_type": "PRODUCT_ADDED_TO_CART",
-                                        },
-                                        color="primary",
-                                        size="sm",
-                                    ),
-                                    dbc.Button(
-                                        "Purchase (+100)",
-                                        id={"type": "trigger-btn", "user_id": uid, "event_type": "PRODUCT_PURCHASED"},
-                                        color="success",
-                                        size="sm",
-                                    ),
-                                ],
-                                size="sm",
-                            ),
-                            md=7,
-                            className="d-flex align-items-center justify-content-md-end flex-wrap gap-1",
-                        ),
-                    ],
-                    className="align-items-center g-2",
-                ),
-                (
-                    dbc.Alert(trigger_feedback, color="success", className="mt-2 mb-0 py-1 px-2 small")
-                    if trigger_feedback
-                    else None
-                ),
-            ],
-            className="bg-light",
-        )
-
+    trigger_bar = (
+        _render_dev_trigger_footer(uid, default_pid, product_options, trigger_feedback) if enable_dev_trigger else None
+    )
     card_classes = "mb-4 shadow-sm card-just-updated" if just_updated else "mb-4 shadow-sm"
     return dbc.Card(
         [
-            dbc.CardHeader(
-                dbc.Row(
-                    [
-                        dbc.Col(
-                            [
-                                html.Span(uid, className="fw-bold me-2"),
-                                dbc.Badge(snapshot.profile.gender, color="secondary", className="me-1"),
-                                dbc.Badge(snapshot.profile.age_group, color="secondary", className="me-1"),
-                                dbc.Badge(snapshot.profile.persona_segment, color="info", className="me-1"),
-                                dbc.Badge(f"Budget: {snapshot.profile.budget_tier}", color="dark", className="me-1"),
-                            ],
-                            md=7,
-                        ),
-                        dbc.Col(
-                            [
-                                dbc.Badge(
-                                    f"v{snapshot.carousel_version}", color="primary", className="me-1", pill=True
-                                ),
-                                dbc.Badge(
-                                    freshness_text,
-                                    color="success" if (is_hot or just_updated) else "secondary",
-                                    className="me-2",
-                                    pill=True,
-                                ),
-                                dbc.Badge(
-                                    f"Excl 30m: {snapshot.excluded_30m_count} | "
-                                    f"Cart/WL: {snapshot.excluded_cart_wishlist_count} | "
-                                    f"90d Bought: {snapshot.excluded_90d_purchased_count}",
-                                    color="light",
-                                    text_color="dark",
-                                    className="border",
-                                ),
-                            ],
-                            md=5,
-                            className="text-md-end",
-                        ),
-                    ],
-                    className="align-items-center g-1",
-                )
-            ),
+            _render_inspection_card_header(snapshot, freshness_text, is_hot, just_updated),
             dbc.CardBody(
                 [
                     html.H6("Live Top-10 Recommended Product Carousel", className="fw-semibold mb-2"),
@@ -323,7 +387,7 @@ def render_user_inspection_card(
 def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
     """Create and configure the workspace-private Databricks Apps Dash application."""
     resolved_backend = backend or create_backend_from_env()
-    enable_dev_trigger = os.getenv("ENABLE_TEST_EVENT_TRIGGER", "true").lower() == "true"
+    enable_dev_trigger = os.getenv("ENABLE_TEST_EVENT_TRIGGER", "false").lower() == "true"
 
     dash_app = dash.Dash(
         __name__,
@@ -341,7 +405,7 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
 
     @server.route("/api/product-image/<product_id>")
     def product_image(product_id: str) -> Response:
-        """Serve cached `.webp` or `.svg` product thumbnails with immutable private browser caching."""
+        """Serve cached `.webp` or `.svg` product thumbnails with ETag-revalidated private caching."""
         data, mime_type, etag = resolved_backend.load_product_image_bytes(product_id)
         if request.headers.get("If-None-Match") == etag:
             return Response(status=304, headers={"ETag": etag})
@@ -349,12 +413,12 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
             data,
             mimetype=mime_type,
             headers={
-                "Cache-Control": "private, max-age=86400, immutable",
+                "Cache-Control": f"private, max-age={DEFAULT_IMAGE_CACHE_MAX_AGE_SEC}, must-revalidate",
                 "ETag": etag,
             },
         )
 
-    all_users = resolved_backend.list_all_users(limit=2000)
+    all_users = resolved_backend.list_all_users(limit=DEFAULT_MAX_DROPDOWN_USERS)
     user_dropdown_options = [
         {
             "label": f"{u.user_id} | {u.gender} {u.age_group} | {u.persona_segment}",
@@ -364,10 +428,13 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
     ]
     product_options = [
         {
-            "label": f"{p['product_id']} — {p['product_name']} (${float(p['unit_price_usd']):.2f})",
+            "label": (
+                f"{p['product_id']} — {p.get('brand', '')} · {p['product_name']} "
+                f"(${float(p['unit_price_usd']):.2f} · {p.get('price_category', 'MID_RANGE')})"
+            ),
             "value": p["product_id"],
         }
-        for p in resolved_backend.list_catalog_products(limit=360)
+        for p in resolved_backend.list_catalog_products(limit=DEFAULT_MAX_DROPDOWN_PRODUCTS)
     ]
 
     dash_app.layout = dbc.Container(
@@ -375,7 +442,7 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
             dcc.Store(id="user-version-watermarks", data={}),
             dcc.Store(id="pinned-random-users", data=[]),
             dcc.Store(id="trigger-feedback-store", data={}),
-            dcc.Interval(id="poll-interval", interval=2000, n_intervals=0, disabled=False),
+            dcc.Interval(id="poll-interval", interval=DEFAULT_POLL_INTERVAL_MS, n_intervals=0, disabled=False),
             dbc.Row(
                 [
                     dbc.Col(
@@ -593,7 +660,6 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
         is_interval_tick = triggered == "poll-interval"
 
         if is_interval_tick and current_wm == prev_wm and set(target_user_ids) == set(prev_wm.keys()):
-            # Zero DOM flicker and zero scroll jump when no displayed user's carousel_version changed
             return (dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update)
 
         viewer_email = extract_workspace_user_email() or "authenticated-workspace-user"
@@ -625,11 +691,23 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
     return dash_app
 
 
-app = create_dash_app()
-server = app.server
+def create_server() -> Any:
+    """WSGI application factory for Gunicorn (`gunicorn 'app:create_server()'`)."""
+    return create_dash_app().server
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily materialize module-level `app`/`server` for `gunicorn app:server` without side effects on import."""
+    if name in ("app", "server"):
+        dash_app = create_dash_app()
+        globals()["app"] = dash_app
+        globals()["server"] = dash_app.server
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 if __name__ == "__main__":
     # Production runs via Gunicorn (`app.yaml` binds 0.0.0.0:${DATABRICKS_APP_PORT:-8000}).
     host = os.environ.get("DATABRICKS_APP_HOST", "127.0.0.1")
     port = int(os.environ.get("DATABRICKS_APP_PORT", "8000"))
-    app.run(host=host, port=port, debug=False)
+    create_dash_app().run(host=host, port=port, debug=False)

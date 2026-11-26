@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import mlflow
 import numpy as np
 from mlflow.exceptions import MlflowException
 from mlflow.tracking import MlflowClient
+from pydantic.dataclasses import dataclass
 
 if TYPE_CHECKING:
     from src.python.modules.training.ranker_datasets import RankingFoldDataset

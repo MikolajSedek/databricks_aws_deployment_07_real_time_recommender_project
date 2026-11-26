@@ -97,6 +97,9 @@ Each area is scored 1–5:
 | PY-2 | **Error handling**: never bare `except`, never `except Exception: pass`. Catch the narrowest exception, log with context, re-raise or convert to a domain error. A fallback is allowed only if it is explicit, logged at WARNING+, and **not** in a security or data-integrity path. |
 | PY-3 | **Configuration over literals**: catalogs, schemas, paths, branch ids, thresholds and weights come from `RecommenderProjectConfig`/CLI/bundle variables. A literal like `recommender_dev` appearing twice is a defect. |
 | PY-4 | **Module design**: single responsibility; modules > ~300 lines or mixing data + logic + I/O are split. Large static taxonomies live in versioned data files (YAML/JSON) with a validator, not in code. |
+| PY-4a | **Function sizing & composability**: functions > 50–70 lines or cyclomatic complexity ≥ 10 must be decomposed into small, single-responsibility composable functions. Always prefer function composition over monolithic procedures. Avoid deeply nested multi-level loops; extract inner loop operations into named helper functions. |
+| PY-4b | **Zero magic numbers & strings**: magic numbers (thresholds, weights, multipliers, timeouts, ports, window sizes) and literal magic strings must be moved to function arguments with documented default values or named constants with explanatory comments. |
+| PY-4c | **OOP & Design Principles**: (1) **Dependency injection over singletons**: inject collaborating services, pools, token providers, and configs explicitly via constructors/parameters rather than global singletons or ambient state. (2) **Composition over inheritance**: prefer composition (`typing.Protocol`, delegates) over deep inheritance hierarchies; inherit only when extending framework classes (e.g. `PythonModel`, `StreamingQueryListener`). (3) **Prototypes over factory methods**: prefer prototype cloning/copying (`dataclasses.replace`, `.clone()`, prototype instances) over complex factory classes/methods when generating configured variants. (4) **Factory method discipline**: use factory methods only where strictly required (e.g. polymorphic dispatch based on runtime configuration strings or deserializing dynamic payloads). (5) **Pydantic dataclasses**: prefer Pydantic dataclasses (`from pydantic.dataclasses import dataclass`) over standard dataclasses where runtime validation, type coercion, or data contract enforcement is beneficial. (6) **Small methods & properties**: keep methods and properties small (ideally 5–25 lines) with single logical responsibility; properties must be fast, side-effect-free accessors. |
 | PY-5 | **Purity & immutability**: no hidden global state; no module-level mutable caches without a lock and a documented eviction policy; no mutation of inputs. |
 | PY-6 | **Determinism**: seeded RNG passed explicitly; time injected (`reference_time`) rather than read via `datetime.now()` inside logic. |
 | PY-7 | **Validation**: referential integrity of reference data is asserted in code (e.g. every `complementary_subcategory` exists), not only counts. |
@@ -122,6 +125,8 @@ Each area is scored 1–5:
 | SP-8 | **Time semantics**: document whether windows are anchored to event time, max-event time or wall-clock; avoid `crossJoin` against a global aggregate when a `Window` or broadcast variable states intent. |
 | SP-9 | **Layering**: pipeline entrypoints never import from other pipeline entrypoints; shared code lives in `src/python/modules`. |
 | SP-10 | **Data quality**: expectations/DQX at layer boundaries; row counts and null-rate assertions after loads. |
+| SP-11 | **Refactor complex logical operations** (Palantir style guide): Keep logic expressions inside .filter() or F.when() to at most 3 expressions. Group complex logic into descriptive named boolean Column variables (e.g. has_operator, is_active, within_window). Eliminate nested parenthesis soup and redundant sub-conditions. |
+| SP-12 | **Limit chaining of expressions & isolate contexts** (Palantir style guide): Avoid multi-line chains mixing operations of different types or contexts (.select, .filter, .withColumns, .join). Isolate into sequential steps (1: select & filter; 2: withColumns; 3: joins; 4: final select contract). Limit chains to at most 3–5 statements per logical concern; extract longer chains into named functions. Never use \\ for line breaks; wrap multiline expressions in parentheses. |
 
 ---
 
@@ -155,6 +160,7 @@ Each area is scored 1–5:
 | DB-8 | **Fail-closed backends**: production must refuse to start if required bindings are missing; mock/local backends are enabled only by an explicit `LOCAL_MOCK=true` flag and live in a dev-only module/tests. |
 | DB-9 | **Zerobus**: target tables live in a catalog with explicit `MANAGED LOCATION`; the SP has explicit `USE CATALOG/USE SCHEMA/SELECT/MODIFY`; Protobuf uses a single root message with `buf.validate` string enums. |
 | DB-10 | **Governance**: UC aliases (`@Champion`, `@Challenger`, `@PreviousChampion`), never stages; table/column comments and tags for PII. |
+| DB-11 | **Post-deployment & completeness verification**: Use Genie Code CLI (genie) and AGENTS.md verification contracts to assert deployment health (DABs, pipelines, apps, serving endpoints) and data completeness (row counts, partition coverage, embedding dimensions, zero-null constraints) before signing off deployments. |
 
 ---
 

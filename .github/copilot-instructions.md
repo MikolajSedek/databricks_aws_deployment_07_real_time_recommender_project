@@ -52,6 +52,9 @@ All implementations in this project **MUST** adhere to these authoritative refer
 15. **Databricks' Zerobus Event Data Ingestion Deep-Dive Demo (Josue Bogran & Scott Haines)**: [`https://www.youtube.com/watch?v=UNxJor_w8yE`](https://www.youtube.com/watch?v=UNxJor_w8yE) ([`newfront/zerobus-flow`](https://github.com/newfront/zerobus-flow))
 16. **Lakeflow Spark Declarative Pipelines: Streaming and Batch ETL Deep Dive (Jacek Laskowski)**: [`https://www.youtube.com/watch?v=M0DJCER2Rl4`](https://www.youtube.com/watch?v=M0DJCER2Rl4) ([`books.japila.pl/spark-declarative-pipelines`](https://books.japila.pl/spark-declarative-pipelines))
 
+17. **Databricks Genie Code CLI Documentation**: [https://docs.databricks.com/aws/en/genie-code/genie-code-cli?language=Windows](https://docs.databricks.com/aws/en/genie-code/genie-code-cli?language=Windows)
+    - Terminal-native coding agent running locally on Windows/macOS/Linux, preconfigured for Databricks data, pipelines, models, and apps. Uses Databricks CLI and Genie One (databricks genie ask) under OAuth U2M authentication to discover and query Unity Catalog data, inspect deployment results, and assert data/pipeline completeness without separate model subscriptions.
+
 ---
 
 ## 2. Architecture & Upstream Data Contract
@@ -64,8 +67,7 @@ All implementations in this project **MUST** adhere to these authoritative refer
 - **Unity Catalog Model Registry (`data_engineering_dev.ml_models`)**:
   - Models registered under `databricks-uc` and promoted via movable aliases (`@Champion`, `@Challenger`, `@PreviousChampion`).
 - **Distributed Spark Batch Inference (`data_engineering_dev.ml_predictions`)**:
-  - Batch scoring via `fe.score_batch()` and `mlflow.pyfunc.spark_udf(..., env_manager="local")`.
-- **Real-Time Streaming, Ingestion & Operational Serving**:
+  - Batch scoring via `fe.score_batch()` and `mlflow.pyfunc.spark_udf(..., env_manager="local")`.\n- **Real-Time Streaming, Ingestion & Operational Serving**:
   - **Zerobus Direct Ingest**: Direct brokerless gRPC/Protobuf push streaming straight to Unity Catalog Managed Delta tables (~150ms durability, ~5s SQL readiness) with WAL buffering and serverless scaling.
   - **Structured Streaming & Lakeflow SDP**: Enzyme-backed Materialized Views (`@dp.materialized_view`) for incremental SQL batch rollups, Lakeflow Streaming Tables (`@dp.table`, `AUTO CDC`) with automatic flow checkpoints, and Structured Streaming with `transformWithState` (`StatefulProcessor`) and Real-Time Mode (`trigger(realTime="5 minutes")`) for sub-second operational actions.
   - **Lakebase Postgres**: Serverless OLTP Postgres with instant branching, synced tables from Unity Catalog Delta tables, and Lakebase CDF change streaming for low-latency operational serving and online feature store.
@@ -84,23 +86,35 @@ All implementations in this project **MUST** adhere to these authoritative refer
    - Composable pure functions (`Column -> Column` and `DataFrame -> DataFrame`) in `src/python/modules/` chained via `.transform()`.
    - Single-projection `.withColumns({...})` dictionaries; zero chained `.withColumn()` calls.
    - Explicit `.select()` column contracts and `StructType` nullability.
-3. **Databricks Lakebase Postgres**:
+   - **Function Sizing & Composability**: Decompose long/complex functions (>50–70 lines or CC ≥ 10) into atomic, composable single-responsibility functions.
+   - **Loop Discipline**: Avoid deeply nested multi-level loops; extract inner loop bodies into named helper functions.
+   - **Zero Magic Numbers/Strings**: Move all thresholds, weights, multipliers, timeouts, and string literals to function arguments with documented defaults or named constants with explanatory comments.
+   - **Refactor Complex Logical Operations (Palantir Style Guide)**: In `.filter()` and `F.when()`, avoid inline logic with more than 3 expressions. Group complex conditions into descriptive named boolean `Column` variables to eliminate parentheses soup and redundant sub-conditions.
+   - **Limit Chaining of Expressions & Isolate Contexts (Palantir Style Guide)**: Avoid multi-line chains mixing operations of different types or contexts (`.select`, `.filter`, `.withColumns`, `.join`). Isolate into sequential steps (1: select & filter; 2: withColumns; 3: joins; 4: final select contract). Limit chains to at most 3–5 statements per logical concern; extract longer chains into named functions. Never use `\` for line continuations; wrap in parentheses. Assign intermediate DataFrames to descriptive variable names.
+3. **Object-Oriented Programming (OOP) & Architecture Standards**:
+   - **Dependency Injection over Singletons**: Always prefer dependency injection over singletons or ambient global state. Pass collaborating services, connection pools, token providers, clocks, and configurations as explicit constructor or method arguments, defaulting to standard implementations.
+   - **Composition over Inheritance**: Always prefer object composition (delegation, `typing.Protocol` interfaces, composite components) over deep inheritance hierarchies. Inherit only when extending third-party framework classes (e.g. `mlflow.pyfunc.PythonModel`, `StreamingQueryListener`).
+   - **Prototypes over Factory Methods**: Prefer prototype cloning/copying (`dataclasses.replace`, `.clone()`, prototype instances) over complex factory classes or methods when generating variants of configured objects.
+   - **Factory Method Discipline**: Restrict factory methods to cases with legitimate polymorphic dispatch based on runtime configuration strings (e.g. selecting an image encoder backend) or deserialization from dynamic wire formats.
+   - **Pydantic Dataclasses over Standard Dataclasses**: Use Pydantic dataclasses (`from pydantic.dataclasses import dataclass`) where runtime validation, type coercion, or data contract enforcement is beneficial.
+   - **Small Methods & Cohesive Properties**: Keep methods and properties small (ideally 5–25 lines) with single logical responsibility. Properties must be fast, side-effect-free accessors.
+4. **Databricks Lakebase Postgres**:
    - Manage projects, branches, and autoscaling compute via `databricks postgres` CLI / SDK endpoints.
    - Use `postgres_synced_tables` to mirror Unity Catalog Delta tables for sub-millisecond application reads.
    - Enforce OAuth / Service Principal tokens; never hardcode connection credentials.
-4. **Databricks Zerobus Ingest**:
+5. **Databricks Zerobus Ingest**:
    - Stream telemetry directly to pre-created Unity Catalog Managed Delta tables via non-blocking Zerobus gRPC SDKs (`ingest_record_offset()` + `AckCallback`) or REST/OTLP/MQTT endpoints without intermediate message brokers.
    - Target catalogs **MUST** configure an explicit external `MANAGED LOCATION` (`storage_root`); grant explicit `USE CATALOG`, `USE SCHEMA`, `SELECT`, and `MODIFY` privileges directly to the Service Principal.
    - Follow the Protobuf single root-message `FileDescriptorSet` rule and declare enum wire fields as `string` with `buf.validate` (`string.in`) constraints.
-5. **Apache Spark Structured Streaming & Lakeflow SDP**:
+6. **Apache Spark Structured Streaming & Lakeflow SDP**:
    - Match engine to SLA: **Enzyme Materialized Views** (`@dp.materialized_view`) for incremental Silver/Gold SQL batch semantics; **Lakeflow Streaming Tables** (`from pyspark import pipelines as dp`, `@dp.table`, `dp.create_auto_cdc_flow`) with automatic per-flow checkpoints and `spark-pipelines dry-run` / `databricks bundle validate` verification; and **Structured Streaming** for sub-second operational SLAs or custom stateful logic.
    - For Real-Time Mode (RTM, ~5ms–500ms latency), use `.trigger(realTime="5 minutes")` + `.outputMode("update")` + `spark.databricks.streaming.realTimeMode.enabled=true` on fixed-size classic compute (Photon disabled); never use unsupported `.trigger(continuous=...)`.
    - Use `transformWithState` (`StatefulProcessor` + RocksDB `RocksDBStateStoreProvider` + `ttlDurationMs`/timers), persistent UC Volume `checkpointLocation`, and event-time watermarking (`withWatermark()`).
-6. **Databricks Apps**:
+7. **Databricks Apps**:
    - Choose AppKit (TypeScript/React) for full-stack data apps; FastAPI (`uvicorn app:app --port 8000`) for Python backend/ML serving.
    - Bind resources via `app.yaml` `valueFrom` (never hardcode warehouse IDs or passwords).
    - Listen on `0.0.0.0` at `DATABRICKS_APP_PORT` (default 8000). Never bind to port 8080.
-7. **Testing (`pytest` & `pytest-mock`)**:
+8. **Testing (`pytest` & `pytest-mock`)**:
    - **Mirroring**: Test folder hierarchy must strictly mirror `src/python/modules/` (e.g. `tests/modules/<layer>/test_<module>.py`).
    - **Fixtures**: Always use `@pytest.fixture` to supply test DataFrames and data payloads; never instantiate hardcoded test data inline in test bodies.
    - **Parametrization**: Use `@pytest.mark.parametrize` with explicit `ids` to run multiple test scenarios/edge cases in a single test function.

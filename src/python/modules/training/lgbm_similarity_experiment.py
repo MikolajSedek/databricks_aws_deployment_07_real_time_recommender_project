@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +12,7 @@ import numpy as np
 import pandas as pd
 from mlflow.models import infer_signature
 from mlflow.pyfunc import PythonModel, PythonModelContext
+from pydantic.dataclasses import dataclass
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
@@ -82,6 +82,7 @@ def run_lgbm_similarity_ranker_experiment(
     n_trials: int = 20,
     spark_parallelism: int = 4,
     run_leakage_guard: bool = True,
+    visual_pairs_available: int | None = None,
 ) -> RankerTrainingOutcome:
     """Train, explain with TreeSHAP, log PyFunc model, register to UC, and govern @Champion LGBMRanker."""
     if is_databricks_tracking_uri():
@@ -96,13 +97,15 @@ def run_lgbm_similarity_ranker_experiment(
     )
 
     with mlflow.start_run(run_name="lgbm_product_similarity_ranker_parent") as parent_run:
-        mlflow.set_tags(
-            {
-                "project": "07_real_time_recommender_project",
-                "model_family": "lightgbm_lambdarank",
-                "target_model_fqn": config.ranker_model_fqn,
-            }
-        )
+        run_tags = {
+            "project": "07_real_time_recommender_project",
+            "model_family": "lightgbm_lambdarank",
+            "target_model_fqn": config.ranker_model_fqn,
+        }
+        if visual_pairs_available is not None:
+            run_tags["visual_similarity_enabled"] = "true" if visual_pairs_available > 0 else "false"
+            mlflow.log_metric("visual_pairs_available", float(visual_pairs_available))
+        mlflow.set_tags(run_tags)
 
         # 1. Single-feature target leakage check
         if run_leakage_guard:
@@ -232,8 +235,7 @@ def score_candidates_with_champion_ranker(
     rank_win = Window.partitionBy("anchor_product_id").orderBy(
         F.col("lgbm_rank_score").desc(), F.col("candidate_product_id").asc()
     )
-    return (
-        candidates_df.withColumns({"lgbm_rank_score": score_udf(F.struct(*[F.col(c) for c in RANKER_FEATURE_COLUMNS]))})
-        .withColumns({"rank_order": F.row_number().over(rank_win)})
-        .filter(F.col("rank_order") <= F.lit(top_k))
-    )
+    feature_struct = F.struct(*[F.col(c) for c in RANKER_FEATURE_COLUMNS])
+    scored_candidates = candidates_df.withColumns({"lgbm_rank_score": score_udf(feature_struct)})
+    ranked_candidates = scored_candidates.withColumns({"rank_order": F.row_number().over(rank_win)})
+    return ranked_candidates.filter(F.col("rank_order") <= F.lit(top_k))

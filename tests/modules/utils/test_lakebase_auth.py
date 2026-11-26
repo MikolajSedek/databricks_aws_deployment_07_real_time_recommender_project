@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import pytest
+from pytest_mock import MockerFixture
 
-from src.python.modules.utils.lakebase_auth import LakebaseTokenProvider
+from src.python.modules.utils.lakebase_auth import LakebaseTokenProvider, _default_databricks_bearer_fetcher
 
 
 @pytest.fixture()
@@ -53,3 +54,46 @@ def test_lakebase_token_provider_rejects_empty_bearer(fake_clock: list[float]) -
     )
     with pytest.raises(RuntimeError, match="empty OAuth bearer"):
         provider.get_oauth_bearer()
+
+
+@pytest.mark.parametrize(
+    ("auth_headers", "env_token", "expected_bearer"),
+    [
+        ({"Authorization": "Bearer sdk-oauth-token"}, None, "sdk-oauth-token"),
+        ({"authorization": "raw-header-token"}, None, "raw-header-token"),
+        ({}, "env-fallback-token", "env-fallback-token"),
+    ],
+    ids=["bearer_prefix_header", "raw_auth_header", "env_fallback_token"],
+)
+def test_default_databricks_bearer_fetcher_resolves_sdk_and_env_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    auth_headers: dict[str, str],
+    env_token: str | None,
+    expected_bearer: str,
+) -> None:
+    """Verify `_default_databricks_bearer_fetcher` parses SDK headers and env fallback cleanly."""
+    fake_cfg = mocker.MagicMock()
+    fake_cfg.authenticate.return_value = auth_headers
+    mocker.patch("databricks.sdk.core.Config", return_value=fake_cfg)
+    monkeypatch.delenv("PGPASSWORD", raising=False)
+    monkeypatch.delenv("LAKEBASE_OAUTH_TOKEN", raising=False)
+    if env_token is not None:
+        monkeypatch.setenv("LAKEBASE_OAUTH_TOKEN", env_token)
+
+    assert _default_databricks_bearer_fetcher() == expected_bearer
+
+
+def test_default_databricks_bearer_fetcher_raises_when_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    """Verify `_default_databricks_bearer_fetcher` fails closed when neither SDK nor env supplies a token."""
+    fake_cfg = mocker.MagicMock()
+    fake_cfg.authenticate.return_value = {}
+    mocker.patch("databricks.sdk.core.Config", return_value=fake_cfg)
+    monkeypatch.delenv("PGPASSWORD", raising=False)
+    monkeypatch.delenv("LAKEBASE_OAUTH_TOKEN", raising=False)
+
+    with pytest.raises(RuntimeError, match="Unable to obtain Databricks OAuth bearer token"):
+        _default_databricks_bearer_fetcher()

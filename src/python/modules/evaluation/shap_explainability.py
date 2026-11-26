@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -12,12 +11,14 @@ import mlflow
 import numpy as np
 import pandas as pd
 import shap
+from pydantic import ConfigDict
+from pydantic.dataclasses import dataclass
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=ConfigDict(arbitrary_types_allowed=True))
 class ShapExplainabilityResult:
     """Immutable summary of SHAP feature attributions and logged MLflow explainability artifacts."""
 

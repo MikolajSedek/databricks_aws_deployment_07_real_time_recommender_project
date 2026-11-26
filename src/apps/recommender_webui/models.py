@@ -24,9 +24,14 @@ class UserEventCard(BaseModel):
     event_rank: int = Field(..., ge=1, le=20)
     product_id: str
     product_name: str
+    brand: str = ""
     product_description: str
     category: str
     subcategory: str
+    target_gender: str = "UNISEX"
+    target_age_group: str = "ALL_ADULT"
+    unit_price_usd: float = 0.0
+    price_category: str = "MID_RANGE"
     image_url: str
     event_type: str
     event_points: float
@@ -39,10 +44,14 @@ class CarouselRecommendation(BaseModel):
     rank: int = Field(..., ge=1, le=10)
     product_id: str
     product_name: str
+    brand: str = ""
     product_description: str
     category: str
     subcategory: str
+    target_gender: str = "UNISEX"
+    target_age_group: str = "ALL_ADULT"
     unit_price_usd: float
+    price_category: str = "MID_RANGE"
     image_url: str
     score: float
     provenance_tier: str

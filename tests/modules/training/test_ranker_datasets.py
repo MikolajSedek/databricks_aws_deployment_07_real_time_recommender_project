@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 import numpy as np
 import pandas as pd
 import pytest
-from pyspark.sql import SparkSession
+from pyspark.sql import DataFrame, SparkSession
 
 from src.python.modules.features.visual_embeddings import VisualSimilarityPair, build_visual_similarity_df
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog, generate_user_personas
@@ -45,8 +45,9 @@ def synthetic_ranking_folds() -> tuple[RankingFoldDataset, RankingFoldDataset]:
     return _make_fold("train"), _make_fold("val")
 
 
-def test_build_disjoint_ranking_folds_produces_three_temporal_splits(spark: SparkSession) -> None:
-    """Verify Train, Validation, and Holdout Test disjoint sliding folds execute cleanly with visual features."""
+@pytest.fixture()
+def spark_fold_inputs(spark: SparkSession) -> tuple[DataFrame, DataFrame, DataFrame, datetime]:
+    """Provide fixture-backed Spark products, historical events, and visual similarity DataFrames."""
     ref_time = datetime(2026, 11, 25, 12, 0, 0, tzinfo=UTC)
     products = generate_product_catalog(reference_time=ref_time)
     users = generate_user_personas(num_users=25, seed=19, reference_time=ref_time)
@@ -75,6 +76,14 @@ def test_build_disjoint_ranking_folds_produces_three_temporal_splits(spark: Spar
         ],
         computed_at=ref_time,
     )
+    return products_df, events_df, visual_sim_df, ref_time
+
+
+def test_build_disjoint_ranking_folds_produces_three_temporal_splits(
+    spark_fold_inputs: tuple[DataFrame, DataFrame, DataFrame, datetime],
+) -> None:
+    """Verify Train, Validation, and Holdout Test disjoint sliding folds execute cleanly with visual features."""
+    products_df, events_df, visual_sim_df, ref_time = spark_fold_inputs
 
     train_f, val_f, test_f = build_disjoint_ranking_folds(
         silver_events_df=events_df,

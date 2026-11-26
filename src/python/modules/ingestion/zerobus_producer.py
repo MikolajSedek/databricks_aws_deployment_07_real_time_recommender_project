@@ -8,8 +8,9 @@ import os
 import threading
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass
 from typing import Any
+
+from pydantic.dataclasses import dataclass
 
 from src.python.modules.ingestion.event_simulator import iterate_live_session_events
 
@@ -161,6 +162,7 @@ def stream_live_ecommerce_traffic(
     sleep_interval = 1.0 / float(max(1, events_per_second))
 
     def _paced_events() -> Iterable[dict[str, Any]]:
+        """Yield simulated session events throttled to the configured EPS rate until deadline."""
         deadline = time.monotonic() + float(duration_seconds)
         for emitted, evt in enumerate(event_iter):
             if emitted >= total_target or time.monotonic() >= deadline:

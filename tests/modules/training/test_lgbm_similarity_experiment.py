@@ -1,7 +1,8 @@
-"""Integration tests for MLflow 3 LightGBM LGBMRanker experiment, UC governance, and scoring."""
+"""Integration tests for MLflow 3 LightGBM LGBMRanker experiment, UC governance, visual telemetry, and scoring."""
 
 from __future__ import annotations
 
+import mlflow
 import numpy as np
 import pandas as pd
 import pytest
@@ -41,17 +42,27 @@ def three_ranking_folds() -> tuple[RankingFoldDataset, RankingFoldDataset, Ranki
 
 
 @pytest.mark.mlflow
+@pytest.mark.parametrize(
+    ("visual_pairs_available", "expected_tag"),
+    [
+        (1080, "true"),
+        (0, "false"),
+    ],
+    ids=["visual_similarity_enabled", "visual_similarity_disabled_svg_only"],
+)
 def test_run_lgbm_similarity_ranker_experiment_end_to_end(
     mlflow_tracking_uri: str,
     three_ranking_folds: tuple[RankingFoldDataset, RankingFoldDataset, RankingFoldDataset],
+    visual_pairs_available: int,
+    expected_tag: str,
 ) -> None:
-    """Verify full MLflow 3 training, TreeSHAP logging, PyFunc registration, @Champion promotion, and scoring."""
+    """Verify MLflow 3 training, visual telemetry, TreeSHAP logging, PyFunc registration, @Champion, and scoring."""
     _ = mlflow_tracking_uri
     train_f, val_f, test_f = three_ranking_folds
     config = RecommenderProjectConfig(
         catalog="test_cat",
-        ranker_model_name="test_lgbm_ranker",
-        ranker_experiment_path="pytest_lgbm_ranker_exp",
+        ranker_model_name=f"test_lgbm_ranker_{visual_pairs_available}",
+        ranker_experiment_path=f"pytest_lgbm_ranker_exp_{visual_pairs_available}",
         min_holdout_ndcg_at_10=0.30,
     )
 
@@ -63,11 +74,17 @@ def test_run_lgbm_similarity_ranker_experiment_end_to_end(
         test_fold=test_f,
         n_trials=2,
         spark_parallelism=1,
+        visual_pairs_available=visual_pairs_available,
     )
     assert outcome.run_id
     assert outcome.model_version == "1"
     assert outcome.promoted_alias == "Champion"
     assert outcome.test_ndcg_at_10 >= 0.30
+
+    # Verify L8 visual availability metric and tag on the MLflow parent run
+    parent_run = mlflow.MlflowClient().get_run(outcome.run_id)
+    assert parent_run.data.metrics["visual_pairs_available"] == pytest.approx(float(visual_pairs_available))
+    assert parent_run.data.tags["visual_similarity_enabled"] == expected_tag
 
     # Score pandas candidate table with the promoted @Champion PyFunc model
     candidates_pdf = test_f.features_df.head(20).copy()

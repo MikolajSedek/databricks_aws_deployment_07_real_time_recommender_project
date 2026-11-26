@@ -5,14 +5,18 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+import logging
+import random
+import time
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
 from PIL import Image
+from pydantic.dataclasses import dataclass
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
@@ -30,10 +34,27 @@ from src.python.modules.utils.config import (
     VISUAL_EMBEDDING_ANN_THRESHOLD,
     VISUAL_EMBEDDING_DEFAULT_BACKEND,
     VISUAL_EMBEDDING_DEFAULT_MODEL,
+    VISUAL_EMBEDDING_DEFAULT_REVISION,
     VISUAL_SIMILARITY_TOP_K,
 )
 
+logger = logging.getLogger(__name__)
+
 SUPPORTED_RASTER_SUFFIXES: tuple[str, ...] = (".webp", ".png", ".jpg", ".jpeg")
+
+_TRANSIENT_ERROR_MARKERS: tuple[str, ...] = (
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "rate limit",
+    "too many requests",
+    "temporarily unavailable",
+    "timeout",
+    "timed out",
+    "connection reset",
+)
 
 IMAGE_EMBEDDINGS_SCHEMA = StructType(
     [
@@ -173,20 +194,52 @@ def identify_stale_product_images(
 
 
 class SiglipImageEncoder:
-    """Serverless CPU/GPU batch encoder powered by Hugging Face SigLIP (`google/siglip-base-patch16-224`)."""
+    """Serverless CPU/GPU batch encoder powered by Hugging Face SigLIP (`google/siglip-base-patch16-224`).
 
-    def __init__(self, model_name: str = VISUAL_EMBEDDING_DEFAULT_MODEL, batch_size: int = 32) -> None:
+    Supports pinned Hugging Face commit SHAs (`revision`) for reproducible downloads and local UC Volume
+    staged directories (`/Volumes/.../hf_models/...`) loaded offline with `local_files_only=True`.
+    """
+
+    def __init__(
+        self,
+        model_name: str = VISUAL_EMBEDDING_DEFAULT_MODEL,
+        batch_size: int = 32,
+        revision: str | None = VISUAL_EMBEDDING_DEFAULT_REVISION,
+        local_files_only: bool = False,
+    ) -> None:
         """Configure Hugging Face SigLIP vision encoder parameters with lazy runtime loading."""
         self._model_name = model_name
         self._batch_size = max(1, int(batch_size))
+        self._revision = revision
+        self._local_files_only = bool(local_files_only)
         self._processor: Any = None
         self._model: Any = None
         self._device: str = "cpu"
 
     @property
     def model_name(self) -> str:
-        """Return configured Hugging Face SigLIP model identifier."""
+        """Return configured Hugging Face SigLIP model identifier (including pinned revision when remote)."""
+        if self._revision and not Path(self._model_name).is_dir():
+            return f"{self._model_name}@{self._revision[:12]}"
         return self._model_name
+
+    @property
+    def revision(self) -> str | None:
+        """Return pinned Hugging Face commit revision, if configured."""
+        return self._revision
+
+    @staticmethod
+    def _extract_feature_tensor(raw_output: Any) -> Any:
+        """Safely extract 2D image feature tensor from raw Tensor or Transformers ModelOutput objects."""
+        if hasattr(raw_output, "detach"):
+            return raw_output
+        for attr in ("image_embeds", "pooler_output", "last_hidden_state"):
+            candidate = getattr(raw_output, attr, None)
+            if candidate is not None and hasattr(candidate, "detach"):
+                return candidate
+        if isinstance(raw_output, (tuple, list)) and raw_output and hasattr(raw_output[0], "detach"):
+            return raw_output[0]
+        raise TypeError(f"Unsupported output type returned by SigLIP get_image_features: {type(raw_output)!r}")
 
     def _ensure_loaded(self) -> None:
         """Lazily load PyTorch and Transformers SigLIP weights on first batch call."""
@@ -195,8 +248,16 @@ class SiglipImageEncoder:
         torch = importlib.import_module("torch")
         transformers = importlib.import_module("transformers")
         self._device = "cuda" if torch.cuda.is_available() else "cpu"
-        self._processor = transformers.AutoImageProcessor.from_pretrained(self._model_name)
-        self._model = transformers.AutoModel.from_pretrained(self._model_name).to(self._device)
+
+        is_local_dir = Path(self._model_name).is_dir()
+        load_kwargs: dict[str, Any] = {}
+        if is_local_dir or self._local_files_only:
+            load_kwargs["local_files_only"] = True
+        if self._revision and not is_local_dir:
+            load_kwargs["revision"] = self._revision
+
+        self._processor = transformers.AutoImageProcessor.from_pretrained(self._model_name, **load_kwargs)
+        self._model = transformers.AutoModel.from_pretrained(self._model_name, **load_kwargs).to(self._device)
         self._model.eval()
 
     def encode_images(self, image_paths: Sequence[Path]) -> np.ndarray:
@@ -214,8 +275,12 @@ class SiglipImageEncoder:
                 inputs = self._processor(images=pil_images, return_tensors="pt")
                 pixel_values = inputs["pixel_values"].to(self._device)
                 with torch.no_grad():
-                    features = self._model.get_image_features(pixel_values=pixel_values)
-                batches.append(features.detach().cpu().numpy().astype(np.float32))
+                    raw_features = self._model.get_image_features(pixel_values=pixel_values)
+                feature_tensor = self._extract_feature_tensor(raw_features)
+                feature_arr = feature_tensor.detach().cpu().numpy().astype(np.float32)
+                if feature_arr.ndim == 3:
+                    feature_arr = feature_arr.mean(axis=1)
+                batches.append(feature_arr)
             finally:
                 for img in pil_images:
                     img.close()
@@ -277,15 +342,38 @@ class OpenClipImageEncoder:
         return l2_normalize_embeddings(np.vstack(batches))
 
 
+def _is_transient_endpoint_error(exc: Exception) -> bool:
+    """Return True for transient throttling/5xx/network exceptions safe to retry with backoff."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and status_code in {429, 500, 502, 503, 504}:
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_ERROR_MARKERS)
+
+
 class DatabricksAIGatewayImageEncoder:
     """Optional Databricks Model Serving External Model encoder (e.g. AWS Bedrock Titan Multimodal via AI Gateway)."""
 
-    def __init__(self, endpoint_name: str, workspace_client: Any | None = None) -> None:
-        """Bind to a governed Databricks External Model endpoint using runtime SDK authentication."""
+    def __init__(
+        self,
+        endpoint_name: str,
+        workspace_client: Any | None = None,
+        max_retries: int = 3,
+        base_backoff_seconds: float = 0.5,
+        max_concurrency: int = 4,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """Bind to a governed Databricks External Model endpoint with bounded retry/backoff and concurrency."""
         if not endpoint_name.strip():
             raise ValueError("endpoint_name must be a non-empty Databricks Model Serving endpoint name.")
         self._endpoint_name = endpoint_name.strip()
         self._workspace_client = workspace_client
+        self._max_retries = max(0, int(max_retries))
+        self._base_backoff_seconds = max(0.0, float(base_backoff_seconds))
+        self._max_concurrency = max(1, int(max_concurrency))
+        self._sleep_fn = sleep_fn
 
     @property
     def model_name(self) -> str:
@@ -326,19 +414,45 @@ class DatabricksAIGatewayImageEncoder:
 
         raise ValueError(f"Unsupported embedding payload returned by endpoint '{payload}'.")
 
+    def _query_single_image(self, client: Any, path: Path) -> list[float]:
+        """Query the External Model endpoint for one image with bounded exponential backoff + jitter."""
+        encoded_b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+        attempt = 0
+        while True:
+            try:
+                response = client.serving_endpoints.query(
+                    name=self._endpoint_name,
+                    inputs={"inputImage": encoded_b64},
+                )
+                return self._extract_embedding_vector(response)
+            except Exception as exc:
+                if attempt >= self._max_retries or not _is_transient_endpoint_error(exc):
+                    raise
+                delay = self._base_backoff_seconds * (2**attempt) + random.uniform(  # noqa: S311
+                    0.0, self._base_backoff_seconds * 0.25
+                )
+                logger.warning(
+                    "Transient AI Gateway error on '%s' (attempt %s/%s): %s; retrying in %.2fs",
+                    path.name,
+                    attempt + 1,
+                    self._max_retries,
+                    exc,
+                    delay,
+                )
+                self._sleep_fn(delay)
+                attempt += 1
+
     def encode_images(self, image_paths: Sequence[Path]) -> np.ndarray:
         """Send base64-encoded product images to Databricks AI Gateway and return L2-normalized vectors."""
         if not image_paths:
             return np.empty((0, 0), dtype=np.float32)
         client = self._get_client()
-        vectors: list[list[float]] = []
-        for path in image_paths:
-            encoded_b64 = base64.b64encode(path.read_bytes()).decode("ascii")
-            response = client.serving_endpoints.query(
-                name=self._endpoint_name,
-                inputs={"inputImage": encoded_b64},
-            )
-            vectors.append(self._extract_embedding_vector(response))
+        if self._max_concurrency == 1 or len(image_paths) == 1:
+            vectors = [self._query_single_image(client, path) for path in image_paths]
+        else:
+            workers = min(self._max_concurrency, len(image_paths))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                vectors = list(pool.map(lambda p: self._query_single_image(client, p), image_paths))
         return l2_normalize_embeddings(np.asarray(vectors, dtype=np.float32))
 
 
@@ -387,11 +501,18 @@ def create_image_encoder(
     model_name: str = VISUAL_EMBEDDING_DEFAULT_MODEL,
     endpoint_name: str | None = None,
     batch_size: int = 32,
+    model_revision: str | None = VISUAL_EMBEDDING_DEFAULT_REVISION,
+    local_files_only: bool = False,
 ) -> ImageEmbeddingEncoder:
     """Instantiate the configured 1D product image embedding encoder backend."""
     normalized = backend.strip().lower()
     if normalized == "siglip":
-        return SiglipImageEncoder(model_name=model_name, batch_size=batch_size)
+        return SiglipImageEncoder(
+            model_name=model_name,
+            batch_size=batch_size,
+            revision=model_revision,
+            local_files_only=local_files_only,
+        )
     if normalized == "open_clip":
         return OpenClipImageEncoder(model_name=model_name, batch_size=batch_size)
     if normalized == "databricks_ai_gateway":
@@ -414,6 +535,40 @@ def _try_import_faiss() -> Any | None:
         return None
 
 
+def _select_top_k_row_deterministic(
+    raw_row_scores: np.ndarray,
+    anchor_idx: int,
+    id_list: list[str],
+    effective_k: int,
+) -> list[tuple[float, str]]:
+    """Select exact top-K neighbors in O(N) using `np.partition` with deterministic `product_id ASC` tie-breaking."""
+    n_items = len(id_list)
+    row_scores = np.clip(raw_row_scores.astype(np.float64, copy=True), -1.0, 1.0)
+    row_scores[anchor_idx] = -np.inf
+
+    if n_items - 1 <= effective_k:
+        selected_indices = [idx for idx in range(n_items) if idx != anchor_idx]
+        candidates = [(float(row_scores[idx]), id_list[idx]) for idx in selected_indices]
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        return candidates[:effective_k]
+
+    kth_pos = n_items - effective_k
+    kth_val = float(np.partition(row_scores, kth_pos)[kth_pos])
+
+    strictly_gt = np.flatnonzero(row_scores > kth_val)
+    eq_kth = np.flatnonzero(row_scores == kth_val)
+
+    gt_candidates = [(float(row_scores[int(idx)]), id_list[int(idx)]) for idx in strictly_gt]
+    gt_candidates.sort(key=lambda item: (-item[0], item[1]))
+
+    remaining = effective_k - len(gt_candidates)
+    if remaining <= 0:
+        return gt_candidates[:effective_k]
+
+    eq_candidates = sorted(id_list[int(idx)] for idx in eq_kth)
+    return gt_candidates + [(kth_val, cand_id) for cand_id in eq_candidates[:remaining]]
+
+
 def compute_visual_neighbors(
     product_ids: Sequence[str],
     embeddings: np.ndarray,
@@ -422,10 +577,10 @@ def compute_visual_neighbors(
     prefer_faiss: bool = True,
     hnsw_m: int = 32,
 ) -> list[VisualSimilarityPair]:
-    """Compute top-K visual cosine neighbors using exact IP (<50k SKUs) or HNSW ANN (>=50k SKUs).
+    """Compute top-K visual cosine neighbors using exact IP (<50k SKUs) or FAISS HNSW ANN (>=50k SKUs).
 
-    For the 360-SKU catalog in ARCHITECTURE.md, exact inner product over L2-normalized vectors
-    executes in <2ms with 100% recall while retaining an automatic HNSW scale-out path.
+    When `faiss` is unavailable, falls back to pure-NumPy chunked exact inner product using O(N)
+    `np.partition` top-K selection (not approximate ANN); install `faiss-cpu` for HNSW scale-out >=50k SKUs.
     """
     n_items = len(product_ids)
     if n_items < 2 or top_k <= 0:
@@ -474,7 +629,8 @@ def compute_visual_neighbors(
                 )
         return pairs
 
-    # Pure-NumPy exact fallback (chunked when N >= ann_threshold to keep memory bounded)
+    # Pure-NumPy exact inner-product fallback using O(N) np.partition selection per row
+    # (chunked when N >= ann_threshold to cap peak similarity matrix memory).
     engine_name = "numpy_chunked_ip" if use_ann else "numpy_exact_ip"
     chunk_size = 512 if use_ann else n_items
     id_list = [str(pid) for pid in product_ids]
@@ -484,14 +640,13 @@ def compute_visual_neighbors(
         sim_block = np.matmul(normed[start:end], normed.T)
         for local_idx in range(end - start):
             anchor_idx = start + local_idx
-            row_scores = sim_block[local_idx]
-            candidates = [
-                (float(np.clip(float(row_scores[c_idx]), -1.0, 1.0)), id_list[c_idx])
-                for c_idx in range(n_items)
-                if c_idx != anchor_idx
-            ]
-            candidates.sort(key=lambda item: (-item[0], item[1]))
-            for rank_num, (sim_score, cand_id) in enumerate(candidates[:effective_k], start=1):
+            top_neighbors = _select_top_k_row_deterministic(
+                raw_row_scores=sim_block[local_idx],
+                anchor_idx=anchor_idx,
+                id_list=id_list,
+                effective_k=effective_k,
+            )
+            for rank_num, (sim_score, cand_id) in enumerate(top_neighbors, start=1):
                 pairs.append(
                     VisualSimilarityPair(
                         anchor_product_id=id_list[anchor_idx],

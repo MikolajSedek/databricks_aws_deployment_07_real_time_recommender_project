@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from dataclasses import dataclass
 from typing import Any, cast
 
 import lightgbm as lgb
@@ -12,6 +11,7 @@ import mlflow
 import numpy as np
 import optuna
 import pandas as pd
+from pydantic.dataclasses import dataclass
 from pyspark.sql import SparkSession
 from pyspark.sql.types import DoubleType, IntegerType, StringType, StructField, StructType
 
@@ -40,18 +40,41 @@ class RankerHpoResult:
     total_trials: int
 
 
+# Hyperparameter search space boundaries and evaluation defaults with rationale
+DEFAULT_RANKER_EVAL_AT_K: int = 10  # Position cutoff K for NDCG@K ranking evaluation
+DEFAULT_EARLY_STOPPING_ROUNDS: int = 20  # Number of non-improving boosting rounds before stopping
+DEFAULT_FALLBACK_ESTIMATORS: int = 50  # Fallback tree count when best_iteration_ is zero/unset
+
+DEFAULT_LR_MIN: float = 0.02  # Lower bound for logarithmic learning rate search
+DEFAULT_LR_MAX: float = 0.15  # Upper bound for logarithmic learning rate search
+DEFAULT_NUM_LEAVES_MIN: int = 15  # Minimum tree leaf count
+DEFAULT_NUM_LEAVES_MAX: int = 63  # Maximum tree leaf count (balanced for 360-SKU scale)
+DEFAULT_MAX_DEPTH_MIN: int = 3  # Minimum maximum tree depth
+DEFAULT_MAX_DEPTH_MAX: int = 8  # Maximum tree depth to control overfitting
+DEFAULT_MIN_CHILD_SAMPLES_MIN: int = 5  # Minimum samples required in a leaf node
+DEFAULT_MIN_CHILD_SAMPLES_MAX: int = 40  # Maximum child sample threshold
+DEFAULT_SUBSAMPLE_MIN: float = 0.65  # Minimum row subsampling ratio
+DEFAULT_COLSAMPLE_MIN: float = 0.65  # Minimum feature column subsampling ratio
+DEFAULT_REG_ALPHA_MAX: float = 5.0  # L1 regularization upper bound
+DEFAULT_REG_LAMBDA_MAX: float = 10.0  # L2 regularization upper bound
+DEFAULT_N_ESTIMATORS_MIN: int = 40  # Minimum boosting rounds
+DEFAULT_N_ESTIMATORS_MAX: int = 200  # Maximum boosting rounds
+
+
 def _suggest_ranker_params(trial: optuna.Trial) -> dict[str, Any]:
     """Sample a LightGBM LambdaRank hyperparameter configuration from Optuna TPE."""
     return {
-        "learning_rate": trial.suggest_float("learning_rate", 0.02, 0.15, log=True),
-        "num_leaves": trial.suggest_int("num_leaves", 15, 63),
-        "max_depth": trial.suggest_int("max_depth", 3, 8),
-        "min_child_samples": trial.suggest_int("min_child_samples", 5, 40),
-        "subsample": trial.suggest_float("subsample", 0.65, 1.0),
-        "colsample_bytree": trial.suggest_float("colsample_bytree", 0.65, 1.0),
-        "reg_alpha": trial.suggest_float("reg_alpha", 1e-4, 5.0, log=True),
-        "reg_lambda": trial.suggest_float("reg_lambda", 1e-4, 10.0, log=True),
-        "n_estimators": trial.suggest_int("n_estimators", 40, 200),
+        "learning_rate": trial.suggest_float("learning_rate", DEFAULT_LR_MIN, DEFAULT_LR_MAX, log=True),
+        "num_leaves": trial.suggest_int("num_leaves", DEFAULT_NUM_LEAVES_MIN, DEFAULT_NUM_LEAVES_MAX),
+        "max_depth": trial.suggest_int("max_depth", DEFAULT_MAX_DEPTH_MIN, DEFAULT_MAX_DEPTH_MAX),
+        "min_child_samples": trial.suggest_int(
+            "min_child_samples", DEFAULT_MIN_CHILD_SAMPLES_MIN, DEFAULT_MIN_CHILD_SAMPLES_MAX
+        ),
+        "subsample": trial.suggest_float("subsample", DEFAULT_SUBSAMPLE_MIN, 1.0),
+        "colsample_bytree": trial.suggest_float("colsample_bytree", DEFAULT_COLSAMPLE_MIN, 1.0),
+        "reg_alpha": trial.suggest_float("reg_alpha", 1e-4, DEFAULT_REG_ALPHA_MAX, log=True),
+        "reg_lambda": trial.suggest_float("reg_lambda", 1e-4, DEFAULT_REG_LAMBDA_MAX, log=True),
+        "n_estimators": trial.suggest_int("n_estimators", DEFAULT_N_ESTIMATORS_MIN, DEFAULT_N_ESTIMATORS_MAX),
     }
 
 
@@ -64,12 +87,14 @@ def _evaluate_single_ranker_trial(
     y_val: np.ndarray,
     group_val: list[int],
     seed: int = 42,
+    eval_at_k: int = DEFAULT_RANKER_EVAL_AT_K,
+    stopping_rounds: int = DEFAULT_EARLY_STOPPING_ROUNDS,
+    fallback_estimators: int = DEFAULT_FALLBACK_ESTIMATORS,
 ) -> tuple[float, int]:
-    """Train one LGBMRanker candidate with early stopping and return (val_ndcg_at_10, best_iteration)."""
+    """Train one LGBMRanker candidate with early stopping and return (val_ndcg_at_k, best_iteration)."""
     model = lgb.LGBMRanker(
         objective="lambdarank",
-        metric="ndcg",
-        ndcg_eval_at=[10],
+        eval_at=[eval_at_k],
         random_state=seed,
         n_jobs=1,
         verbosity=-1,
@@ -81,12 +106,11 @@ def _evaluate_single_ranker_trial(
         group=group_train,
         eval_set=[(x_val, y_val)],
         eval_group=[group_val],
-        eval_at=[10],
-        callbacks=[lgb.early_stopping(stopping_rounds=20, verbose=False)],
+        callbacks=[lgb.early_stopping(stopping_rounds=stopping_rounds, verbose=False)],
     )
     val_preds = np.asarray(model.predict(x_val), dtype=float)
-    val_ndcg = compute_ndcg_at_k(y_val, val_preds, group_val, k=10)
-    best_iter = int(getattr(model, "best_iteration_", 0) or params.get("n_estimators", 50))
+    val_ndcg = compute_ndcg_at_k(y_val, val_preds, group_val, k=eval_at_k)
+    best_iter = int(getattr(model, "best_iteration_", 0) or params.get("n_estimators", fallback_estimators))
     return val_ndcg, max(1, best_iter)
 
 
@@ -136,6 +160,7 @@ def run_spark_optuna_lgbm_ranker_hpo(
             specs_df = spark.createDataFrame(trial_specs).repartition(current_wave)
 
             def _worker_eval(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
+                """Evaluate assigned Optuna trial parameter batches on a Spark executor worker."""
                 for batch in iterator:
                     rows: list[dict[str, Any]] = []
                     for row in batch.itertuples(index=False):

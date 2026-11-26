@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 import click
-from pyspark.errors import AnalysisException
 from pyspark.sql import DataFrame, SparkSession
 
 from src.python.modules.features.similarity_engineering import (
@@ -18,7 +17,10 @@ from src.python.modules.features.similarity_engineering import (
     pack_product_to_product_top30,
     score_events_with_points_and_decay,
 )
-from src.python.modules.streaming.carousel_cascade import build_top_10_carousel
+from src.python.modules.streaming.carousel_cascade import (
+    build_fallback_lookups_from_rows,
+    build_top_10_carousel,
+)
 from src.python.modules.streaming.lakebase_sink import seed_lakebase_initial_state
 from src.python.modules.training.lgbm_similarity_experiment import (
     RankerTrainingOutcome,
@@ -26,41 +28,16 @@ from src.python.modules.training.lgbm_similarity_experiment import (
     score_candidates_with_champion_ranker,
 )
 from src.python.modules.training.ranker_datasets import build_disjoint_ranking_folds
-from src.python.modules.utils.config import CAROUSEL_SIZE, RecommenderProjectConfig
+from src.python.modules.utils.config import CAROUSEL_SIZE, RecommenderProjectConfig, resolve_default_catalog
 from src.python.modules.utils.lakebase_auth import LakebaseTokenProvider
+from src.python.modules.utils.spark_utils import read_optional_table
 
-
-def build_fallback_lookups_from_rows(
-    subcat_rows: list[dict[str, Any]],
-    cat_rows: list[dict[str, Any]],
-    bestseller_rows: list[dict[str, Any]],
-) -> tuple[
-    dict[str, list[tuple[str, float]]],
-    dict[str, list[tuple[str, float]]],
-    dict[str, list[dict[str, Any]]],
-]:
-    """Convert similarity and bestseller rows into compact in-memory lookup dictionaries for cascade serving."""
-    subcat_lookup: dict[str, list[tuple[str, float]]] = {}
-    for row in sorted(subcat_rows, key=lambda r: int(r.get("rank_order", 999))):
-        subcat_lookup.setdefault(str(row["anchor_subcategory"]), []).append(
-            (str(row["candidate_subcategory"]), float(row["similarity_score"]))
-        )
-
-    cat_lookup: dict[str, list[tuple[str, float]]] = {}
-    for row in sorted(cat_rows, key=lambda r: int(r.get("rank_order", 999))):
-        cat_lookup.setdefault(str(row["anchor_category"]), []).append(
-            (str(row["candidate_category"]), float(row["similarity_score"]))
-        )
-
-    bestsellers_lookup: dict[str, list[dict[str, Any]]] = {"__GLOBAL__": []}
-    for row in sorted(bestseller_rows, key=lambda r: (-float(r.get("bestseller_score", 0.0)), str(r["product_id"]))):
-        bestsellers_lookup.setdefault(f"subcat:{row['subcategory']}", []).append(row)
-        bestsellers_lookup.setdefault(f"cat:{row['category']}", []).append(row)
-        demo_key = f"demo:{row.get('target_gender', 'UNISEX')}|{row.get('target_age_group', 'ALL_ADULT')}"
-        bestsellers_lookup.setdefault(demo_key, []).append(row)
-        bestsellers_lookup["__GLOBAL__"].append(row)
-
-    return subcat_lookup, cat_lookup, bestsellers_lookup
+__all__ = [
+    "build_fallback_lookups_from_rows",
+    "build_warm_seed_snapshots",
+    "run_train_similarity_and_ranker",
+    "main",
+]
 
 
 def build_warm_seed_snapshots(
@@ -69,8 +46,11 @@ def build_warm_seed_snapshots(
     subcat_sim_lookup: dict[str, list[tuple[str, float]]],
     cat_sim_lookup: dict[str, list[tuple[str, float]]],
     bestsellers_lookup: dict[str, list[dict[str, Any]]],
+    *,
+    reference_time: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Compute initial carousel_version=1 snapshots for all 2,000 users from 30d/90d history."""
+    fallback_ts_ms = int((reference_time or datetime.now(UTC)).timestamp() * 1000)
     p2p_map: dict[str, list[dict[str, Any]]] = {
         str(row["anchor_product_id"]): [dict(c) for c in list(row.get("top_30_candidates") or [])]
         for row in p2p_packed_rows
@@ -106,23 +86,13 @@ def build_warm_seed_snapshots(
                 "user_id": user_id,
                 "carousel_version": carousel.carousel_version,
                 "last_trigger_event_id": recent_events[0]["event_id"] if recent_events else None,
-                "updated_at_ms": int(seed_row.get("seed_ts_ms") or int(datetime.now(UTC).timestamp() * 1000)),
+                "updated_at_ms": int(seed_row.get("seed_ts_ms") or fallback_ts_ms),
                 "excluded_counts_json": json.dumps(carousel.excluded_counts),
                 "top_10_carousel_json": json.dumps(list(carousel.items)),
                 "recent_events_20_json": json.dumps(recent_events),
             }
         )
     return snapshots
-
-
-def _read_optional_table(spark: SparkSession, table_fqn: str) -> DataFrame | None:
-    """Return Spark DataFrame for `table_fqn` if registered in catalog, otherwise None."""
-    try:
-        if not spark.catalog.tableExists(table_fqn):
-            return None
-        return spark.table(table_fqn)
-    except AnalysisException:
-        return None
 
 
 def run_train_similarity_and_ranker(
@@ -139,9 +109,10 @@ def run_train_similarity_and_ranker(
     ref_utc = reference_time or datetime.now(UTC)
     silver_events_df = spark.table(config.table_fqn(config.silver_schema, config.silver_events_table))
     products_df = spark.table(config.dim_products_fqn)
-    visual_sim_df: DataFrame | None = _read_optional_table(spark, config.visual_similarity_fqn)
+    visual_sim_df: DataFrame | None = read_optional_table(spark, config.visual_similarity_fqn)
+    visual_pairs_available = int(visual_sim_df.count()) if visual_sim_df is not None else 0
 
-    # 1. Disjoint sliding temporal folds (including leakage-free visual_cosine_sim) & LGBMRanker training
+    # 1. Disjoint sliding temporal folds (including time-invariant visual_cosine_sim) & LGBMRanker training
     train_fold, val_fold, test_fold = build_disjoint_ranking_folds(
         silver_events_df=silver_events_df,
         products_df=products_df,
@@ -156,6 +127,7 @@ def run_train_similarity_and_ranker(
         test_fold=test_fold,
         n_trials=n_trials,
         spark_parallelism=spark_parallelism,
+        visual_pairs_available=visual_pairs_available,
     )
 
     # 2. Materialize full-window similarity & bestseller tables using @Champion (or newly trained version)
@@ -194,6 +166,7 @@ def run_train_similarity_and_ranker(
     )
 
     # 3. Day-zero warm-seeding of Lakebase Postgres for all 2,000 users when PGHOST is provided
+    #    Driver `.collect()` is bounded by catalog/user cardinality (<= 2,000 users, <= 360 SKUs).
     resolved_pg_host = lakebase_host or os.environ.get("PGHOST")
     if resolved_pg_host:
         seed_rows = [
@@ -206,7 +179,9 @@ def run_train_similarity_and_ranker(
         bs_rows = [r.asDict(recursive=True) for r in bestsellers_df.collect()]
 
         subcat_lookup, cat_lookup, bs_lookup = build_fallback_lookups_from_rows(subcat_rows, cat_rows, bs_rows)
-        snapshots = build_warm_seed_snapshots(seed_rows, packed_rows, subcat_lookup, cat_lookup, bs_lookup)
+        snapshots = build_warm_seed_snapshots(
+            seed_rows, packed_rows, subcat_lookup, cat_lookup, bs_lookup, reference_time=ref_utc
+        )
         seed_lakebase_initial_state(
             initial_snapshots=snapshots,
             lakebase_host=resolved_pg_host,
@@ -218,7 +193,7 @@ def run_train_similarity_and_ranker(
 
 
 @click.command()
-@click.option("--catalog", default="recommender_dev", show_default=True)
+@click.option("--catalog", default=resolve_default_catalog, show_default="RECOMMENDER_CATALOG or recommender_dev")
 @click.option("--experiment-path", default="/Shared/realtime_recommender/lgbm_product_similarity_ranker")
 @click.option("--trace-warehouse-id", default=None, type=str)
 @click.option("--n-trials", default=20, type=int, show_default=True)

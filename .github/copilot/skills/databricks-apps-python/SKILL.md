@@ -19,6 +19,10 @@ parent: databricks-core
 - **MUST** use `dash-bootstrap-components` for Dash app layout and styling
 - **MUST** use `@st.cache_resource` for Streamlit database connections
 - **MUST** deploy Flask with Gunicorn, FastAPI with uvicorn (not dev servers)
+- **MUST** prefer dependency injection (`Depends()`, constructor parameters) over singletons or ambient state
+- **MUST** prefer composition (via `typing.Protocol` interfaces) over class inheritance
+- **MUST** use Pydantic models or Pydantic dataclasses (`from pydantic.dataclasses import dataclass`) for contracts and configs
+- **MUST** prefer prototype cloning (`dataclasses.replace`, `.clone()`) over complex factory methods for object variants
 
 ## Required Steps for Python apps
 

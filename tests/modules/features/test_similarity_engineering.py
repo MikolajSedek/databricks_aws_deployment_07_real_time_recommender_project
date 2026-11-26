@@ -18,7 +18,12 @@ from src.python.modules.features.similarity_engineering import (
 from src.python.modules.features.visual_embeddings import VisualSimilarityPair, build_visual_similarity_df
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog, generate_user_personas
 from src.python.modules.ingestion.event_simulator import simulate_historical_events
-from src.python.modules.utils.config import DECAY_LAMBDA_PER_DAY, MIN_DECAY_WEIGHT, RANKER_FEATURE_COLUMNS
+from src.python.modules.utils.config import (
+    DECAY_LAMBDA_PER_DAY,
+    MIN_DECAY_WEIGHT,
+    PRICE_CATEGORIES,
+    RANKER_FEATURE_COLUMNS,
+)
 
 
 @pytest.fixture()
@@ -38,6 +43,27 @@ def spark_products_and_events(spark: SparkSession) -> tuple[DataFrame, DataFrame
     )
     dim_prods = [{k: v for k, v in p.items() if k not in {"grid_sheet_name", "grid_row", "grid_col"}} for p in products]
     return spark.createDataFrame(dim_prods), spark.createDataFrame(events), ref_time
+
+
+@pytest.fixture()
+def sample_visual_similarity_pairs() -> list[VisualSimilarityPair]:
+    """Provide fixture-backed visual similarity pairs for cold-start and warm-anchor tests."""
+    return [
+        VisualSimilarityPair(
+            anchor_product_id="PRD-001",
+            candidate_product_id="PRD-002",
+            visual_cosine_sim=0.92,
+            visual_rank=1,
+            retrieval_engine="faiss_flat_ip",
+        ),
+        VisualSimilarityPair(
+            anchor_product_id="PRD-001",
+            candidate_product_id="PRD-003",
+            visual_cosine_sim=0.81,
+            visual_rank=2,
+            retrieval_engine="faiss_flat_ip",
+        ),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -78,15 +104,24 @@ def test_score_events_with_points_and_decay_exact_formula(
 def test_similarity_and_bestseller_tables_end_to_end(
     spark_products_and_events: tuple[DataFrame, DataFrame, datetime],
 ) -> None:
-    """Verify bestsellers, subcategory/category similarities, 15-feature P2P candidates, and 1:1 top-30 packing."""
+    """Verify bestsellers, similarities, 15-feature P2P candidates, and 1:1 top-30 packing preserve product metadata."""
     products_df, events_df, ref_time = spark_products_and_events
     scored_df = score_events_with_points_and_decay(events_df, reference_time=ref_time)
 
     bestsellers_df = build_category_subcategory_bestsellers(scored_df, products_df)
     assert bestsellers_df.count() == 360
-    assert {"subcategory_rank", "category_rank", "global_gender_age_rank", "bestseller_score"}.issubset(
-        set(bestsellers_df.columns)
-    )
+    assert {
+        "brand",
+        "price_category",
+        "target_gender",
+        "target_age_group",
+        "unit_price_usd",
+        "product_description",
+        "subcategory_rank",
+        "category_rank",
+        "global_gender_age_rank",
+        "bestseller_score",
+    }.issubset(set(bestsellers_df.columns))
 
     subcat_sim_df, cat_sim_df = build_subcategory_and_category_similarities(scored_df, products_df)
     assert subcat_sim_df.count() > 0
@@ -101,19 +136,33 @@ def test_similarity_and_bestseller_tables_end_to_end(
     )
     assert candidates_df.count() > 0
     assert set(RANKER_FEATURE_COLUMNS).issubset(set(candidates_df.columns))
+    assert {
+        "candidate_brand",
+        "candidate_price",
+        "candidate_price_category",
+        "candidate_gender",
+        "candidate_age_group",
+        "candidate_product_description",
+    }.issubset(set(candidates_df.columns))
 
     packed_df = pack_product_to_product_top30(candidates_df, top_k=10)
     assert packed_df.count() == packed_df.select("anchor_product_id").distinct().count()
     sample_row = packed_df.first()
     assert sample_row is not None
     assert 1 <= len(sample_row["top_30_candidates"]) <= 10
+    first_packed = sample_row["top_30_candidates"][0]
+    assert first_packed["brand"]
+    assert first_packed["price_category"] in PRICE_CATEGORIES
+    assert first_packed["target_gender"]
+    assert first_packed["target_age_group"]
 
 
 def test_visual_similarity_joins_feature_and_augments_cold_start_anchor(
     spark: SparkSession,
     spark_products_and_events: tuple[DataFrame, DataFrame, datetime],
+    sample_visual_similarity_pairs: list[VisualSimilarityPair],
 ) -> None:
-    """Verify visual_cosine_sim populates Feature #15, augments cold-start anchors, and packs into top-30 structs."""
+    """Verify single-pass full_outer visual join populates Feature #15, augments cold-start, and packs structs."""
     products_df, events_df, ref_time = spark_products_and_events
     # Exclude PRD-001 from events so it acts as a zero-event cold-start product
     filtered_events = events_df.filter("product_id != 'PRD-001'")
@@ -121,23 +170,7 @@ def test_visual_similarity_joins_feature_and_augments_cold_start_anchor(
     bestsellers_df = build_category_subcategory_bestsellers(scored_df, products_df)
     subcat_sim_df, _ = build_subcategory_and_category_similarities(scored_df, products_df)
 
-    visual_pairs = [
-        VisualSimilarityPair(
-            anchor_product_id="PRD-001",
-            candidate_product_id="PRD-002",
-            visual_cosine_sim=0.92,
-            visual_rank=1,
-            retrieval_engine="faiss_flat_ip",
-        ),
-        VisualSimilarityPair(
-            anchor_product_id="PRD-001",
-            candidate_product_id="PRD-003",
-            visual_cosine_sim=0.81,
-            visual_rank=2,
-            retrieval_engine="faiss_flat_ip",
-        ),
-    ]
-    visual_sim_df = build_visual_similarity_df(spark, visual_pairs, computed_at=ref_time)
+    visual_sim_df = build_visual_similarity_df(spark, sample_visual_similarity_pairs, computed_at=ref_time)
 
     candidates_df = build_product_to_product_candidates(
         scored_events_df=scored_df,
@@ -154,8 +187,12 @@ def test_visual_similarity_joins_feature_and_augments_cold_start_anchor(
     assert cold_rows[0]["visual_cosine_sim"] == pytest.approx(0.92, rel=1e-5)
     assert cold_rows[0]["cooccurrence_cosine_sim"] == pytest.approx(0.0)
     assert cold_rows[0]["stage1_similarity_score"] > 0.0
+    assert cold_rows[0]["candidate_brand"]
+    assert cold_rows[0]["candidate_price_category"] in PRICE_CATEGORIES
 
     packed_df = pack_product_to_product_top30(candidates_df, top_k=10)
     cold_packed = packed_df.filter("anchor_product_id = 'PRD-001'").collect()[0]
     assert cold_packed["top_30_candidates"][0]["product_id"] == "PRD-002"
     assert cold_packed["top_30_candidates"][0]["visual_cosine_sim"] == pytest.approx(0.92, rel=1e-5)
+    assert cold_packed["top_30_candidates"][0]["brand"]
+    assert cold_packed["top_30_candidates"][0]["price_category"] in PRICE_CATEGORIES

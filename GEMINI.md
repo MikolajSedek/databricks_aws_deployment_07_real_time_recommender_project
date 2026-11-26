@@ -125,19 +125,31 @@ This repository consumes governed Gold Kimball Star Schema views produced by **P
    - Tier 1 `Column -> Column` expression builders + Tier 2 `DataFrame -> DataFrame` step functions composed via `.transform()`.
    - Batch column projections via `.withColumns({...})`; never chain multiple `.withColumn()` calls or mutate DataFrames in `for` loops.
    - Explicit `.select()` schema contracts and `StructType` nullability definitions.
-4. **Databricks Lakebase Postgres Standards**:
+   - **Function Sizing & Composability**: Keep individual functions under 50–70 lines (ideally 15–35 lines) with single logical responsibility. Always prefer function composability (`.transform()`, pipeline composition, pure helper functions) over giant multi-branch functions.
+   - **Avoid Multi-Level Loops**: Never write deep nested multi-level loops; decompose nested processing into atomic helper functions, generators, or comprehensions.
+   - **Zero Magic Numbers and Strings**: Move all thresholds, weights, window lengths, status codes, rates, timeouts, and literals to function arguments with sensible default values or module-level documented constants accompanied by explanatory comments.
+   - **Refactor Complex Logical Operations (Palantir Standards)**: Keep boolean expressions inside .filter() or F.when() to at most 3 expressions inline. Group complex conditions into descriptive, named boolean Column variables (e.g. is_active = (has_registration | has_operator)). Eliminate nested parenthesis soup and redundant sub-conditions.
+   - **Limit Chaining of Expressions & Isolate Contexts (Palantir Standards)**: Avoid chaining heterogeneous operations (.select, .filter, .withColumns, .join) in a single multi-line statement. Divide into clear, sequential logical steps (Step 1: select & filter; Step 2: derive with .withColumns(); Step 3: joins; Step 4: final schema contract .select()). Keep chains to at most 3–5 statements per logical concern; extract longer chains into named functions. Never use \\ for line breaks; wrap multiline expressions in parentheses.
+4. **Object-Oriented Programming (OOP) & Architecture Standards**:
+   - **Dependency Injection over Singletons**: Always prefer dependency injection over singletons or ambient global state. Pass collaborating services, connection pools, token providers, clocks, and configurations as explicit constructor or method arguments, defaulting to standard implementations.
+   - **Composition over Inheritance**: Always prefer object composition (delegation, `typing.Protocol` interfaces, composite components) over deep inheritance hierarchies. Inherit only when extending third-party framework classes (e.g. `mlflow.pyfunc.PythonModel`, `StreamingQueryListener`).
+   - **Prototypes over Factory Methods**: Prefer prototype cloning/copying (`dataclasses.replace`, `.clone()`, prototype instances) over complex factory classes or methods when generating variants of configured objects.
+   - **Factory Method Discipline**: Restrict factory methods to cases with legitimate polymorphic dispatch based on runtime configuration strings (e.g. selecting an image encoder backend) or deserialization from dynamic wire formats.
+   - **Pydantic Dataclasses over Standard Dataclasses**: Use Pydantic dataclasses (`from pydantic.dataclasses import dataclass`) where runtime validation, type coercion, or data contract enforcement is beneficial.
+   - **Small Methods & Cohesive Properties**: Keep methods and properties small (ideally 5–25 lines) with single logical responsibility. Properties must be fast, side-effect-free accessors.
+5. **Databricks Lakebase Postgres Standards**:
    - Manage projects, branches, and autoscaling compute via modern `databricks postgres` CLI / SDK APIs (`w.postgres`).
    - Synchronize governed Unity Catalog Delta tables into Lakebase using `postgres_synced_tables` or DAB configurations for sub-millisecond application reads and online ML feature retrieval.
    - Enforce OAuth / Databricks Service Principal authentication; never place database credentials or passwords in configurations or code.
-5. **Databricks Zerobus Ingest Standards**:
+6. **Databricks Zerobus Ingest Standards**:
    - Ingest high-volume telemetry and streaming events directly into pre-created Unity Catalog Managed Delta tables using official Zerobus gRPC SDKs (`zerobus.sdk` with non-blocking `ingest_record_offset()` + `AckCallback`) or REST/OTLP/MQTT endpoints; skip Kafka/Kinesis unless multi-consumer non-Lakehouse pub/sub fan-out is required.
    - Configure an explicit external catalog `MANAGED LOCATION` (`storage_root`)—never rely on default serverless workspace storage for Zerobus targets—and grant explicit `USE CATALOG`, `USE SCHEMA`, `SELECT`, and `MODIFY` privileges directly to the Service Principal.
    - When authoring Protobuf schemas (`FileDescriptorSet`), nest all dependent sub-messages and enums inside a **single root `message`**, and represent enum wire fields as `string` constrained via `buf.validate` (`string.in`) so Delta columns land as readable strings rather than integers.
-6. **Apache Spark Structured Streaming & Lakeflow SDP Standards**:
+7. **Apache Spark Structured Streaming & Lakeflow SDP Standards**:
    - Match engine to SLA: use **Enzyme-backed Materialized Views** (`@dp.materialized_view`) for incremental Silver/Gold SQL batch semantics; **Lakeflow Streaming Tables** (`from pyspark import pipelines as dp`, `@dp.table`, `dp.create_auto_cdc_flow`) for managed streaming/CDC pipelines with automatic per-flow checkpoints (never set manual `checkpointLocation` inside SDP, and validate DAGs via `spark-pipelines dry-run` / `databricks bundle validate`); and raw **Structured Streaming** for sub-second operational SLAs or custom stateful logic.
    - For Real-Time Mode (RTM, ~5ms–500ms operational latency), use `.trigger(realTime="5 minutes")` with `.outputMode("update")`, `spark.databricks.streaming.realTimeMode.enabled=true`, Photon disabled, and fixed-size classic compute—never use unsupported `.trigger(continuous=...)`.
    - For custom stateful streaming, use `transformWithState` (`StatefulProcessor` with RocksDB `RocksDBStateStoreProvider`, `ValueState`/`ListState`/`MapState`, and `ttlDurationMs`/timers) alongside persistent UC Volume `checkpointLocation` and event-time watermarking (`withWatermark()`).
-7. **Databricks Apps Standards**:
+8. **Databricks Apps Standards**:
    - Select the appropriate framework: **AppKit** (TypeScript/React) for full-stack data apps; **FastAPI** (`uvicorn app:app --port 8000`) for Python backends and ML inference proxying.
    - Declare environment variables via `app.yaml` `valueFrom` (e.g. `valueFrom: "sql-warehouse"`, `valueFrom: "database"`). Never hardcode warehouse IDs or database passwords.
    - Bind HTTP servers to `0.0.0.0` on port `DATABRICKS_APP_PORT` (default `8000`). Never bind to `8080`.

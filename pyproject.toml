@@ -8,36 +8,37 @@ version = "0.1.0"
 description = "Enterprise Real-Time E-Commerce Recommender on Databricks AWS (Zerobus, MLflow 3 + LightGBM, Visual Embeddings, Lakeflow SDP, transformWithState, Lakebase & Private Dash App)"
 readme = "README.md"
 requires-python = ">=3.11"
+# Note: pyspark is provided by Databricks Runtime / Serverless compute and pinned under [dev] for local testing.
 dependencies = [
-    "click>=8.1.7",
+    "click>=8.1.7,<9.0.0",
     "databricks-sdk>=0.40.0",
-    "lightgbm>=4.5.0",
-    "loguru>=0.7.3",
-    "matplotlib>=3.9.0",
-    "mlflow>=3.5.1",
+    "lightgbm>=4.5.0,<5.0.0",
+    "matplotlib>=3.9.0,<4.0.0",
+    "mlflow>=3.5.1,<4.0.0",
     "numpy>=1.26.0,<3.0.0",
-    "optuna>=4.1.0",
+    "optuna>=4.1.0,<5.0.0",
     "pandas>=2.0.0,<3.0.0",
-    "pandas-stubs~=2.3.3",
-    "pillow>=11.0.0",
-    "psycopg[binary,pool]>=3.2.0",
+    "pillow>=11.0.0,<12.0.0",
+    "psycopg[binary,pool]>=3.2.0,<4.0.0",
     "pyarrow>=18.0.0",
-    "pydantic>=2.10.0",
-    "scikit-learn>=1.5.0",
-    "shap>=0.46.0",
+    "pydantic>=2.10.0,<3.0.0",
+    "scikit-learn>=1.5.0,<2.0.0",
+    "shap>=0.46.0,<1.0.0",
 ]
 
 [project.optional-dependencies]
 app = [
     "dash>=2.18.1",
     "dash-bootstrap-components>=1.6.0",
+    "databricks-sdk>=0.40.0",
+    "flask>=3.0.0",
     "gunicorn>=23.0.0",
-    "psycopg[binary,pool]>=3.2.0",
+    "psycopg[binary,pool]>=3.2.0,<4.0.0",
 ]
 vision = [
-    "faiss-cpu>=1.9.0",
-    "torch>=2.5.0",
-    "transformers>=4.46.0",
+    "faiss-cpu>=1.9.0,<2.0.0",
+    "torch>=2.5.0,<3.0.0",
+    "transformers>=4.46.0,<5.0.0",
 ]
 dev = [
     "bandit>=1.8.0",
@@ -46,6 +47,7 @@ dev = [
     "detect-secrets>=1.5.0",
     "interrogate>=1.7.0",
     "mypy>=1.14.0",
+    "pandas-stubs~=2.3.3",
     "pre-commit>=4.0.0",
     "pydocstyle>=6.3.0",
     "pyspark>=4.0.0",
@@ -86,7 +88,14 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-ra --strict-markers"
+markers = [
+    "mlflow: tests exercising MLflow 3 tracking, tracing, TreeSHAP, and model registry",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["src/python"]
 
 [tool.interrogate]
 ignore-init-method = true

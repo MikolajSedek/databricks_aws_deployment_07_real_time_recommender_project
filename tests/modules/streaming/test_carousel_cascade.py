@@ -17,10 +17,14 @@ def cascade_lookup_fixtures() -> dict[str, Any]:
         return {
             "product_id": pid,
             "product_name": f"Product {pid}",
+            "brand": "Alder & Loom",
             "product_description": f"Description {pid}",
             "category": cat,
             "subcategory": subcat,
+            "target_gender": "Men",
+            "target_age_group": "Adult_25_44",
             "unit_price_usd": 99.0,
+            "price_category": "MID_RANGE",
             "image_volume_path": f"/Volumes/recommender_dev/gold/product_images/{pid}.webp",
             "score": score,
             "bestseller_score": score * 100.0,
@@ -63,8 +67,13 @@ def test_build_top_10_carousel_enforces_exclusions_4_tiers_and_post_purchase_boo
             "event_id": "evt-buy-1",
             "product_id": "PRD-SHOE-1",
             "product_name": "Oxford Shoes",
+            "brand": "Harbor & Hide",
             "category": "Men_Footwear",
             "subcategory": "Men_Dress_Shoes",
+            "target_gender": "Men",
+            "target_age_group": "Adult_25_44",
+            "unit_price_usd": 145.0,
+            "price_category": "PREMIUM",
             "event_type": "PRODUCT_PURCHASED",
             "event_points": 100.0,
         }
@@ -86,6 +95,15 @@ def test_build_top_10_carousel_enforces_exclusions_4_tiers_and_post_purchase_boo
     assert len(result.items) == 10
     returned_ids = [item["product_id"] for item in result.items]
     assert len(set(returned_ids)) == 10
+
+    # All required merchandising properties propagate onto every carousel card
+    for item in result.items:
+        assert item["brand"] == "Alder & Loom"
+        assert item["price_category"] == "MID_RANGE"
+        assert item["target_gender"] == "Men"
+        assert item["target_age_group"] == "Adult_25_44"
+        assert item["unit_price_usd"] == 99.0
+        assert item["product_description"].startswith("Description ")
 
     # Strict exclusion rules enforced
     for forbidden in ("PRD-SHOE-1", "PRD-EXCL-30M", "PRD-EXCL-CART", "PRD-EXCL-90D"):

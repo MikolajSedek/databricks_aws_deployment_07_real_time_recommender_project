@@ -74,10 +74,14 @@ def fallback_bundle() -> FallbackLookupBundle:
         {
             "product_id": f"PRD-{i:03d}",
             "product_name": f"Item {i}",
+            "brand": "Alder & Loom",
             "product_description": f"Desc {i}",
             "category": "Men_Apparel",
             "subcategory": "Men_Chinos_Trousers",
+            "target_gender": "Men",
+            "target_age_group": "Adult_25_44",
             "unit_price_usd": 79.0,
+            "price_category": "MID_RANGE",
             "image_volume_path": f"/Volumes/recommender_dev/gold/product_images/PRD-{i:03d}.webp",
             "bestseller_score": float(100 - i),
         }
@@ -88,6 +92,46 @@ def fallback_bundle() -> FallbackLookupBundle:
         cat_sim_lookup={},
         bestsellers_lookup={"__GLOBAL__": global_items},
     )
+
+
+@pytest.fixture()
+def initial_state_df() -> pd.DataFrame:
+    """Provide initialState seed DataFrame with 1 active cart SKU and 1 90d purchased SKU."""
+    return pd.DataFrame(
+        [
+            {
+                "seed_ts_ms": 1764000000000,
+                "purchased_90d_product_ids": ["PRD-002"],
+                "active_cart_wishlist_product_ids": ["PRD-001"],
+                "recent_events_20_json": "[]",
+                "initial_carousel_meta_json": json.dumps({"version": 1, "prev_ranks": {"PRD-003": 1}}),
+            }
+        ]
+    )
+
+
+@pytest.fixture()
+def purchase_retry_batch_df() -> pd.DataFrame:
+    """Provide micro-batch DataFrame containing a purchase event and its duplicate Zerobus retry."""
+    event_row = {
+        "event_id": "evt-100",
+        "product_id": "PRD-001",
+        "product_name": "Item 1",
+        "brand": "Alder & Loom",
+        "product_description": "Desc 1",
+        "category": "Men_Apparel",
+        "subcategory": "Men_Chinos_Trousers",
+        "target_gender": "Men",
+        "target_age_group": "Adult_25_44",
+        "unit_price_usd": 79.0,
+        "price_category": "MID_RANGE",
+        "image_volume_path": "/Volumes/recommender_dev/gold/product_images/PRD-001.webp",
+        "event_type": "PRODUCT_PURCHASED",
+        "event_points": 100.0,
+        "event_timestamp_ms": 1764000100000,
+        "top_30_candidates": None,
+    }
+    return pd.DataFrame([event_row, dict(event_row)])
 
 
 def test_fallback_lookup_cache_hot_reloads_after_ttl(fallback_bundle: FallbackLookupBundle) -> None:
@@ -117,59 +161,17 @@ def test_fallback_lookup_cache_hot_reloads_after_ttl(fallback_bundle: FallbackLo
 
 def test_stateful_processor_deduplicates_retries_evicts_cart_on_purchase_and_emits_top_10(
     fallback_bundle: FallbackLookupBundle,
+    initial_state_df: pd.DataFrame,
+    purchase_retry_batch_df: pd.DataFrame,
 ) -> None:
-    """Verify RocksDB processor hydrates initialState, dedups event_id retries, and enforces exclusions."""
+    """Verify RocksDB processor hydrates initialState, dedups event_id retries, and propagates product properties."""
     handle = _FakeStatefulProcessorHandle()
     processor = UserRecommenderStatefulProcessor(config={"carousel_size": 10}, fallback_bundle=fallback_bundle)
     processor.init(handle)  # type: ignore[arg-type]
 
-    # Hydrate initial state with PRD-001 in active cart and PRD-002 purchased within 90d
-    init_df = pd.DataFrame(
-        [
-            {
-                "seed_ts_ms": 1764000000000,
-                "purchased_90d_product_ids": ["PRD-002"],
-                "active_cart_wishlist_product_ids": ["PRD-001"],
-                "recent_events_20_json": "[]",
-                "initial_carousel_meta_json": json.dumps({"version": 1, "prev_ranks": {"PRD-003": 1}}),
-            }
-        ]
-    )
-    processor.handleInitialState(("USR-00001",), init_df, None)
+    processor.handleInitialState(("USR-00001",), initial_state_df, None)
 
-    # Batch 1: User purchases PRD-001 (evicts it from active cart and moves to 90d purchased) + duplicate event_id
-    batch_df = pd.DataFrame(
-        [
-            {
-                "event_id": "evt-100",
-                "product_id": "PRD-001",
-                "product_name": "Item 1",
-                "product_description": "Desc 1",
-                "category": "Men_Apparel",
-                "subcategory": "Men_Chinos_Trousers",
-                "image_volume_path": "/Volumes/recommender_dev/gold/product_images/PRD-001.webp",
-                "event_type": "PRODUCT_PURCHASED",
-                "event_points": 100.0,
-                "event_timestamp_ms": 1764000100000,
-                "top_30_candidates": None,
-            },
-            {
-                "event_id": "evt-100",  # duplicate Zerobus retry
-                "product_id": "PRD-001",
-                "product_name": "Item 1",
-                "product_description": "Desc 1",
-                "category": "Men_Apparel",
-                "subcategory": "Men_Chinos_Trousers",
-                "image_volume_path": "/Volumes/recommender_dev/gold/product_images/PRD-001.webp",
-                "event_type": "PRODUCT_PURCHASED",
-                "event_points": 100.0,
-                "event_timestamp_ms": 1764000100000,
-                "top_30_candidates": None,
-            },
-        ]
-    )
-
-    outputs = list(processor.handleInputRows(("USR-00001",), iter([batch_df]), None))
+    outputs = list(processor.handleInputRows(("USR-00001",), iter([purchase_retry_batch_df]), None))
     assert len(outputs) == 1
     out_row = outputs[0].iloc[0]
     assert int(out_row["carousel_version"]) == 2
@@ -178,6 +180,21 @@ def test_stateful_processor_deduplicates_retries_evicts_cart_on_purchase_and_emi
     recent = json.loads(str(out_row["recent_events_20_json"]))
     assert len(carousel) == 10
     assert len(recent) == 1  # duplicate event_id dropped
+
+    # Product properties propagate cleanly into both carousel and recent event payloads
+    assert all(
+        item["brand"] == "Alder & Loom"
+        and item["price_category"] == "MID_RANGE"
+        and item["target_gender"] == "Men"
+        and item["target_age_group"] == "Adult_25_44"
+        for item in carousel
+    )
+    assert recent[0]["brand"] == "Alder & Loom"
+    assert recent[0]["price_category"] == "MID_RANGE"
+    assert recent[0]["target_gender"] == "Men"
+    assert recent[0]["target_age_group"] == "Adult_25_44"
+    assert recent[0]["unit_price_usd"] == 79.0
+
     carousel_ids = {item["product_id"] for item in carousel}
     assert "PRD-001" not in carousel_ids
     assert "PRD-002" not in carousel_ids

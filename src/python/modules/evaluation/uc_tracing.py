@@ -10,11 +10,11 @@ from __future__ import annotations
 import importlib
 import logging
 import os
-from dataclasses import dataclass
 from typing import Any
 
 import mlflow
 from mlflow.entities.trace_location import UnityCatalog
+from pydantic.dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 

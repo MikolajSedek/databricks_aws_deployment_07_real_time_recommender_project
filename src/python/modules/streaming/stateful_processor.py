@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
 from typing import Any
 
 import pandas as pd
+from pydantic.dataclasses import dataclass
 from pyspark.sql import DataFrame
 from pyspark.sql.types import LongType, StringType, StructField, StructType
 
@@ -20,6 +20,7 @@ from src.python.modules.utils.config import (
     PURCHASED_EXCLUSION_TTL_MS,
     RECENT_EVENTS_WINDOW_SIZE,
     RECENT_INTERACTION_EXCL_MS,
+    classify_price_category,
 )
 
 try:
@@ -213,13 +214,21 @@ class UserRecommenderStatefulProcessor(_BaseStatefulProcessor):  # type: ignore[
                 parsed_cands = json.loads(packed_raw) if isinstance(packed_raw, str) else list(packed_raw)
                 p2p_candidates[pid] = [dict(c) if not isinstance(c, dict) else c for c in parsed_cands]
 
+            unit_price = round(float(rec.get("unit_price_usd") or 0.0), 2)
+            price_category = str(rec.get("price_category") or classify_price_category(unit_price))
+
             event_record = {
                 "event_id": event_id,
                 "product_id": pid,
                 "product_name": str(rec.get("product_name", pid)),
+                "brand": str(rec.get("brand", "")),
                 "product_description": str(rec.get("product_description", "")),
                 "category": str(rec.get("category", "")),
                 "subcategory": str(rec.get("subcategory", "")),
+                "target_gender": str(rec.get("target_gender", "UNISEX")),
+                "target_age_group": str(rec.get("target_age_group", "ALL_ADULT")),
+                "unit_price_usd": unit_price,
+                "price_category": price_category,
                 "image_volume_path": str(rec.get("image_volume_path", "")),
                 "event_type": evt_type,
                 "event_points": float(rec.get("event_points") or EVENT_POINTS.get(evt_type, 15.0)),

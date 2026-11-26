@@ -11,6 +11,9 @@ variables:
   catalog:
     description: "Target Unity Catalog name with explicit AWS S3 MANAGED LOCATION (required for Zerobus)"
     default: "recommender_dev"
+  wheel_filename:
+    description: "Built Python wheel filename matching pyproject.toml version"
+    default: "databricks_realtime_recommender-0.1.0-py3-none-any.whl"
   experiment_root:
     description: "Workspace directory isolating MLflow 3 experiments per bundle target"
     default: "/Shared/realtime_recommender/${bundle.target}"
@@ -20,34 +23,39 @@ variables:
   lakebase_branch_id:
     description: "Lakebase Postgres branch ID"
     default: "production"
+  enable_test_event_trigger:
+    description: "Enable audited dev Zerobus test-event trigger bar (must remain 'false' in staging/prod)"
+    default: "false"
   visual_embedding_backend:
     description: "Vision encoder backend for product image embeddings (siglip, open_clip, databricks_ai_gateway)"
     default: "siglip"
   visual_embedding_model_name:
-    description: "Vision encoder model checkpoint used for 1D L2-normalized image embeddings"
+    description: "Vision encoder Hugging Face repo ID or staged UC Volume directory for 1D image embeddings"
     default: "google/siglip-base-patch16-224"
+  visual_embedding_model_revision:
+    description: "Pinned Hugging Face commit SHA for reproducible weights (ignored when loading from a UC Volume directory)"
+    default: "7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed"
   visual_ai_gateway_endpoint:
     description: "Optional Databricks External Model endpoint (e.g. AWS Bedrock Titan Multimodal) when backend=databricks_ai_gateway"
     default: ""
-  # Databricks Service Principal Application ID used for automated headless bundle deployment and app lifecycle management.
+  # Databricks Service Principal Application ID used for automated headless bundle deployment, job run_as, and app governance.
   # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
+  # No top-level default is set so staging/prod deployments fail validation unless explicitly supplied per target or CI var.
   deploy_service_principal_id:
-    description: "Service Principal Application ID with CAN_MANAGE on deployed bundle resources"
-    default: "00000000-0000-0000-0000-000000000000"
+    description: "Service Principal Application ID with CAN_MANAGE and job run_as on deployed bundle resources"
   app_viewer_group:
     description: "Databricks workspace group granted CAN_USE on the workspace-private Dash WebUI (no public access)"
-    default: "users"
+    default: "recommender_ops_users"
   trace_warehouse_id:
-    description: "Serverless SQL Warehouse ID resolved dynamically for UC OpenTelemetry trace queries"
-    lookup:
-      warehouse: "Serverless Starter Warehouse"
+    description: "Explicit Serverless SQL Warehouse ID for UC OpenTelemetry trace queries (supply per target)"
+    default: ""
 
 resources:
   pipelines:
     recommender_silver_events_sdp:
       name: "[${bundle.target}] Real-Time Recommender Silver Events SDP"
       catalog: "${var.catalog}"
-      target: "silver"
+      schema: "silver"
       serverless: true
       continuous: false
       libraries:
@@ -64,37 +72,48 @@ resources:
         SHA-256 incremental visual image embeddings (SigLIP + adaptive Exact/HNSW ANN) in parallel,
         computes time-decayed similarities & bestsellers, trains MLflow 3 15-feature LGBMRanker with
         Spark Optuna and TreeSHAP, promotes @Champion, and warm-seeds Lakebase Postgres for all 2,000 users.
+      # Databricks Service Principal Application ID executing batch workflows headlessly.
+      # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
+      run_as:
+        service_principal_name: "${var.deploy_service_principal_id}"
+      timeout_seconds: 10800
+      tags:
+        project: "realtime_recommender"
+        env: "${bundle.target}"
+        workload: "batch_training"
       performance_target: STANDARD
       environments:
         - environment_key: recommender_serverless_env
           spec:
             environment_version: "4"
             dependencies:
-              - "${workspace.root_path}/artifacts/.internal/databricks_realtime_recommender-0.1.0-py3-none-any.whl"
-              - "click>=8.1.7"
-              - "lightgbm>=4.5.0"
-              - "mlflow>=3.5.1"
-              - "optuna>=4.1.0"
-              - "pillow>=11.0.0"
-              - "psycopg[binary,pool]>=3.2.0"
-              - "scikit-learn>=1.5.0"
-              - "shap>=0.46.0"
+              - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
+              - "click>=8.1.7,<9.0.0"
+              - "lightgbm>=4.5.0,<5.0.0"
+              - "mlflow>=3.5.1,<4.0.0"
+              - "optuna>=4.1.0,<5.0.0"
+              - "pillow>=11.0.0,<12.0.0"
+              - "psycopg[binary,pool]>=3.2.0,<4.0.0"
+              - "scikit-learn>=1.5.0,<2.0.0"
+              - "shap>=0.46.0,<1.0.0"
         - environment_key: recommender_vision_serverless_env
           spec:
             environment_version: "4"
             dependencies:
-              - "${workspace.root_path}/artifacts/.internal/databricks_realtime_recommender-0.1.0-py3-none-any.whl"
-              - "click>=8.1.7"
-              - "faiss-cpu>=1.9.0"
-              - "mlflow>=3.5.1"
-              - "pillow>=11.0.0"
-              - "torch>=2.5.0"
-              - "transformers>=4.46.0"
+              - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
+              - "click>=8.1.7,<9.0.0"
+              - "faiss-cpu>=1.9.0,<2.0.0"
+              - "mlflow>=3.5.1,<4.0.0"
+              - "pillow>=11.0.0,<12.0.0"
+              - "torch>=2.5.0,<3.0.0"
+              - "transformers>=4.46.0,<5.0.0"
       tasks:
         - task_key: bootstrap_catalog_and_backfill
           description: "Provision UC schemas/tables, sync fallback Volume images, and backfill 30d + 90d historical events."
           environment_key: recommender_serverless_env
-          max_retries: 0
+          timeout_seconds: 1800
+          max_retries: 1
+          min_retry_interval_millis: 60000
           python_wheel_task:
             package_name: databricks_realtime_recommender
             entry_point: bootstrap-catalog-and-backfill
@@ -103,9 +122,11 @@ resources:
               - "${var.catalog}"
 
         - task_key: refresh_silver_sdp
-          description: "Run Lakeflow Spark Declarative Pipeline for deduplicated Silver events and initial state seed."
+          description: "Run Lakeflow Spark Declarative Pipeline for deduplicated Silver events, quarantine, and seed."
           depends_on:
             - task_key: bootstrap_catalog_and_backfill
+          timeout_seconds: 3600
+          max_retries: 1
           pipeline_task:
             pipeline_id: "${resources.pipelines.recommender_silver_events_sdp.id}"
 
@@ -114,7 +135,9 @@ resources:
           depends_on:
             - task_key: bootstrap_catalog_and_backfill
           environment_key: recommender_vision_serverless_env
-          max_retries: 0
+          timeout_seconds: 3600
+          max_retries: 1
+          min_retry_interval_millis: 60000
           python_wheel_task:
             package_name: databricks_realtime_recommender
             entry_point: compute-visual-embeddings
@@ -125,6 +148,8 @@ resources:
               - "${var.visual_embedding_backend}"
               - "--model-name"
               - "${var.visual_embedding_model_name}"
+              - "--model-revision"
+              - "${var.visual_embedding_model_revision}"
               - "--ai-gateway-endpoint"
               - "${var.visual_ai_gateway_endpoint}"
 
@@ -134,7 +159,9 @@ resources:
             - task_key: refresh_silver_sdp
             - task_key: compute_visual_embeddings
           environment_key: recommender_serverless_env
-          max_retries: 0
+          timeout_seconds: 5400
+          max_retries: 1
+          min_retry_interval_millis: 60000
           python_wheel_task:
             package_name: databricks_realtime_recommender
             entry_point: train-similarity-and-ranker
@@ -151,24 +178,35 @@ resources:
       description: >-
         Lightweight Serverless CPU job that incrementally embeds newly uploaded/changed WebP product thumbnails
         (SHA-256 cached) using SigLIP and refreshes product_visual_similarity via adaptive Exact/HNSW retrieval.
+      # Databricks Service Principal Application ID executing on-demand visual embedding refresh.
+      # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
+      run_as:
+        service_principal_name: "${var.deploy_service_principal_id}"
+      timeout_seconds: 3600
+      tags:
+        project: "realtime_recommender"
+        env: "${bundle.target}"
+        workload: "visual_embeddings"
       performance_target: STANDARD
       environments:
         - environment_key: recommender_vision_serverless_env
           spec:
             environment_version: "4"
             dependencies:
-              - "${workspace.root_path}/artifacts/.internal/databricks_realtime_recommender-0.1.0-py3-none-any.whl"
-              - "click>=8.1.7"
-              - "faiss-cpu>=1.9.0"
-              - "mlflow>=3.5.1"
-              - "pillow>=11.0.0"
-              - "torch>=2.5.0"
-              - "transformers>=4.46.0"
+              - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
+              - "click>=8.1.7,<9.0.0"
+              - "faiss-cpu>=1.9.0,<2.0.0"
+              - "mlflow>=3.5.1,<4.0.0"
+              - "pillow>=11.0.0,<12.0.0"
+              - "torch>=2.5.0,<3.0.0"
+              - "transformers>=4.46.0,<5.0.0"
       tasks:
         - task_key: compute_visual_embeddings
           description: "Incrementally compute 1D image vectors and top-K visual cosine similarity into Unity Catalog."
           environment_key: recommender_vision_serverless_env
-          max_retries: 0
+          timeout_seconds: 3600
+          max_retries: 1
+          min_retry_interval_millis: 60000
           python_wheel_task:
             package_name: databricks_realtime_recommender
             entry_point: compute-visual-embeddings
@@ -179,6 +217,8 @@ resources:
               - "${var.visual_embedding_backend}"
               - "--model-name"
               - "${var.visual_embedding_model_name}"
+              - "--model-revision"
+              - "${var.visual_embedding_model_revision}"
               - "--ai-gateway-endpoint"
               - "${var.visual_ai_gateway_endpoint}"
 
@@ -187,6 +227,21 @@ resources:
       description: >-
         Continuous Structured Streaming transformWithState job running on a fixed-size AWS NVMe
         Classic cluster with RocksDB changelog checkpointing and atomic 2-table Lakebase upserts.
+      # Databricks Service Principal Application ID executing the continuous streaming job.
+      # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
+      run_as:
+        service_principal_name: "${var.deploy_service_principal_id}"
+      continuous:
+        pause_status: UNPAUSED
+      health:
+        rules:
+          - metric: STREAMING_BACKLOG_SECONDS
+            op: GREATER_THAN
+            value: 30
+      tags:
+        project: "realtime_recommender"
+        env: "${bundle.target}"
+        workload: "realtime_streaming"
       job_clusters:
         - job_cluster_key: realtime_rocksdb_streaming_cluster
           new_cluster:
@@ -195,6 +250,8 @@ resources:
             num_workers: 2
             data_security_mode: "SINGLE_USER"
             spark_conf:
+              spark.databricks.photon.enabled: "false"
+              spark.sql.shuffle.partitions: "16"
               spark.sql.streaming.stateStore.providerClass: >-
                 org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
               spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled: "true"
@@ -202,8 +259,10 @@ resources:
         - task_key: run_realtime_carousel_stream
           description: "Stream bronze raw_user_events through transformWithState 4-tier cascade into Lakebase Postgres."
           job_cluster_key: realtime_rocksdb_streaming_cluster
+          max_retries: -1
+          min_retry_interval_millis: 30000
           libraries:
-            - whl: "${workspace.root_path}/artifacts/.internal/databricks_realtime_recommender-0.1.0-py3-none-any.whl"
+            - whl: "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
           python_wheel_task:
             package_name: databricks_realtime_recommender
             entry_point: run-realtime-carousel-stream
@@ -216,6 +275,13 @@ resources:
       name: "recommender-webui-${bundle.target}"
       description: "Workspace-private Dash WebUI for real-time recommender inspection (Databricks workspace users only)"
       source_code_path: "./src/apps/recommender_webui"
+      resources:
+        - name: "database"
+          description: "Lakebase Autoscaling Postgres serving database bound per bundle target"
+          database:
+            instance_name: "${var.lakebase_project_id}"
+            database_name: "databricks_postgres"
+            permission: "CAN_CONNECT_AND_CREATE"
       permissions:
         # Strictly scoped to authenticated Databricks workspace users (zero public exposure)
         - level: "CAN_USE"
@@ -235,7 +301,22 @@ targets:
     variables:
       catalog: "recommender_dev"
       experiment_root: "/Workspace/Users/${workspace.current_user.userName}/realtime_recommender/${bundle.target}"
-      app_viewer_group: "users"
+      app_viewer_group: "recommender_dev_users"
+      enable_test_event_trigger: "true"
+      # Dev-only placeholder SP ID; override via BUNDLE_VAR_deploy_service_principal_id for headless CI deploys.
+      # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
+      deploy_service_principal_id: "dev-service-principal-override-required"
+
+  staging:
+    mode: production
+    workspace:
+      profile: staging
+      root_path: /Shared/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      catalog: "recommender_staging"
+      experiment_root: "/Shared/realtime_recommender/staging"
+      app_viewer_group: "recommender_staging_users"
+      enable_test_event_trigger: "false"
 
   prod:
     mode: production
@@ -246,3 +327,4 @@ targets:
       catalog: "recommender_prod"
       experiment_root: "/Shared/realtime_recommender/prod"
       app_viewer_group: "recommender_ops_users"
+      enable_test_event_trigger: "false"

@@ -3,7 +3,7 @@ import os
 import threading
 import time
 from collections.abc import MutableMapping as MutableMappingABC
-from dataclasses import dataclass
+from pydantic.dataclasses import dataclass
 from typing import Any, Callable, Dict, MutableMapping, Tuple
 from urllib.parse import urlsplit
 

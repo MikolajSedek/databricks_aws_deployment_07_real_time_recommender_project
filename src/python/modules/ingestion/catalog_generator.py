@@ -5,16 +5,19 @@ from __future__ import annotations
 import html
 import json
 import random
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from pydantic.dataclasses import dataclass
 
 from src.python.modules.utils.config import (
     CATALOG_NUM_SUBCATEGORIES,
     CATALOG_SKUS_PER_SUBCATEGORY,
     CATALOG_TOTAL_PRODUCTS,
     CATALOG_TOTAL_USERS,
+    RecommenderProjectConfig,
+    classify_price_category,
 )
 
 
@@ -28,6 +31,7 @@ class SubcategorySpec:
     target_age_group: str
     style_cluster: str
     price_range_usd: tuple[float, float]
+    brands: tuple[str, str]
     complementary_subcategories: tuple[str, ...]
     silhouettes: tuple[str, ...]
     materials: tuple[str, ...]
@@ -43,6 +47,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="ADULT_35_54",
         style_cluster="FORMAL_TAILORED",
         price_range_usd=(115.0, 295.0),
+        brands=("Velaire", "Marlowe Atelier"),
         complementary_subcategories=("Women_Tailored_Trousers", "Women_Blouses_Tops", "Women_Dresses"),
         silhouettes=("Chelsea Ankle Boots", "Knee-High Riding Boots", "Block-Heel Booties"),
         materials=("Italian Calfskin", "Brushed Suede", "Pebbled Leather"),
@@ -56,6 +61,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="YOUNG_ADULT_20_34",
         style_cluster="FORMAL_TAILORED",
         price_range_usd=(85.0, 245.0),
+        brands=("Sorelle Studio", "Celeste & Co"),
         complementary_subcategories=("Women_Dresses", "Women_Tailored_Trousers", "Women_Blouses_Tops"),
         silhouettes=("Pointed-Toe Pumps", "Slingback Kitten Heels", "Ballet Loafers"),
         materials=("Nappa Leather", "Satin Trim", "Patent Leather"),
@@ -69,6 +75,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="ADULT_35_54",
         style_cluster="FORMAL_TAILORED",
         price_range_usd=(78.0, 185.0),
+        brands=("Marlowe Atelier", "Atelier Nord"),
         complementary_subcategories=("Women_Blouses_Tops", "Women_Boots", "Women_Heels_Flats"),
         silhouettes=("High-Waist Wide-Leg Trousers", "Pleated Cigarette Pants", "Cropped Ankle Slacks"),
         materials=("Merino Wool Blend", "Stretch Crepe", "Italian Twill"),
@@ -82,6 +89,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="YOUNG_ADULT_20_34",
         style_cluster="FORMAL_TAILORED",
         price_range_usd=(54.0, 145.0),
+        brands=("Lumina Silk", "Sorelle Studio"),
         complementary_subcategories=("Women_Tailored_Trousers", "Women_Heels_Flats", "Women_Boots"),
         silhouettes=("Silk Bow-Tie Blouse", "Draped Satin Shell", "Tailored Poplin Shirt"),
         materials=("Mulberry Silk", "Organic Cotton Poplin", "Fluid Viscose"),
@@ -95,6 +103,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="YOUNG_ADULT_20_34",
         style_cluster="FORMAL_TAILORED",
         price_range_usd=(95.0, 265.0),
+        brands=("Velaire", "Celeste & Co"),
         complementary_subcategories=("Women_Heels_Flats", "Women_Boots", "Women_Blouses_Tops"),
         silhouettes=("Belted Midi Wrap Dress", "A-Line Pleated Dress", "Structured Sheath Dress"),
         materials=("Silk Georgette", "Ribbed Fine Knit", "Structured Ponte"),
@@ -108,6 +117,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="ADULT_35_54",
         style_cluster="FORMAL_TAILORED",
         price_range_usd=(135.0, 349.0),
+        brands=("Alder & Crown", "Bramwell Craft"),
         complementary_subcategories=("Men_Chinos_Trousers", "Men_Casual_Shirts", "Men_Denim_Jeans"),
         silhouettes=("Cap-Toe Oxford Shoes", "Goodyear-Welted Derbies", "Penny Dress Loafers"),
         materials=("Full-Grain Calfskin", "Burnished Leather", "Waxed Suede"),
@@ -121,6 +131,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="YOUNG_ADULT_20_34",
         style_cluster="CASUAL_EVERYDAY",
         price_range_usd=(89.0, 215.0),
+        brands=("Northline", "Verve Court"),
         complementary_subcategories=("Men_Denim_Jeans", "Men_Chinos_Trousers", "Men_Casual_Shirts"),
         silhouettes=("Minimalist Court Sneakers", "Retro Suede Trainers", "Slip-On Knit Sneakers"),
         materials=("Tumbled Leather", "Suede & Mesh", "Recycled Canvas"),
@@ -134,6 +145,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="ADULT_35_54",
         style_cluster="CASUAL_EVERYDAY",
         price_range_usd=(68.0, 158.0),
+        brands=("Bramwell Craft", "Harbor & Loom"),
         complementary_subcategories=("Men_Dress_Shoes", "Men_Casual_Shirts", "Men_Sneakers"),
         silhouettes=("Slim-Tapered Chinos", "Stretch Travel Trousers", "Pleated Twill Pants"),
         materials=("Brushed Cotton Twill", "4-Way Tech Stretch", "Organic Gabardine"),
@@ -147,6 +159,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="YOUNG_ADULT_20_34",
         style_cluster="CASUAL_EVERYDAY",
         price_range_usd=(75.0, 195.0),
+        brands=("Ironloom Denim", "Northline"),
         complementary_subcategories=("Men_Sneakers", "Men_Casual_Shirts", "Men_Dress_Shoes"),
         silhouettes=("Athletic-Fit Tapered Jeans", "Straight Selvedge Denim", "Slim Stretch Jeans"),
         materials=("Japanese Selvedge", "Organic Comfort Denim", "Midweight Ring-Spun Denim"),
@@ -160,6 +173,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="ALL_ADULT",
         style_cluster="CASUAL_EVERYDAY",
         price_range_usd=(52.0, 138.0),
+        brands=("Harbor & Loom", "Alder & Crown"),
         complementary_subcategories=("Men_Chinos_Trousers", "Men_Denim_Jeans", "Men_Dress_Shoes"),
         silhouettes=("Oxford Button-Down Shirt", "Garment-Dyed Linen Shirt", "Brushed Flannel Overshirt"),
         materials=("Heavyweight Oxford Cotton", "Belgian Linen", "Organic Cotton Flannel"),
@@ -173,6 +187,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="CHILD_0_12",
         style_cluster="KIDS_PLAYWEAR",
         price_range_usd=(22.0, 48.0),
+        brands=("MiniSprout", "Pebble & Cub"),
         complementary_subcategories=("Kids_Sneakers", "Kids_Jackets", "Kids_Trousers_Leggings"),
         silhouettes=("Organic Footed Romper", "Snap-Front Dungaree Jumpsuit", "Quilted Play Onesie"),
         materials=("GOTS Organic Cotton", "Soft Bamboo Jersey", "Brushed Interlock Knit"),
@@ -186,6 +201,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="CHILD_0_12",
         style_cluster="KIDS_PLAYWEAR",
         price_range_usd=(34.0, 68.0),
+        brands=("HopStep Kids", "Pebble & Cub"),
         complementary_subcategories=("Kids_Trousers_Leggings", "Kids_Jackets", "Toddler_Rompers"),
         silhouettes=("Velcro Strap Sneakers", "Cushioned Playground Runners", "Slip-On Canvas Shoes"),
         materials=("Breathable Mesh", "Washable Canvas", "Reinforced Toe Leather"),
@@ -199,6 +215,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="CHILD_0_12",
         style_cluster="KIDS_PLAYWEAR",
         price_range_usd=(42.0, 88.0),
+        brands=("TimberTot", "MiniSprout"),
         complementary_subcategories=("Kids_Trousers_Leggings", "Kids_Sneakers", "Toddler_Rompers"),
         silhouettes=("Fleece-Lined Rain Parka", "Packable Puffer Jacket", "Hooded Sherpa Zip Jacket"),
         materials=("Recycled Ripstop Nylon", "Waterproof Shell", "Plush Micro-Fleece"),
@@ -212,6 +229,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="CHILD_0_12",
         style_cluster="KIDS_PLAYWEAR",
         price_range_usd=(18.0, 44.0),
+        brands=("Pebble & Cub", "HopStep Kids"),
         complementary_subcategories=("Kids_Sneakers", "Kids_Jackets", "Toddler_Rompers"),
         silhouettes=("Reinforced-Knee Joggers", "Stretch Jersey Leggings", "Pull-On Corduroy Pants"),
         materials=("Organic French Terry", "Stretch Cotton Jersey", "Soft Baby Corduroy"),
@@ -225,6 +243,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="TEEN_13_19",
         style_cluster="YOUTH_STREETWEAR",
         price_range_usd=(48.0, 115.0),
+        brands=("Kinetix Street", "Volt District"),
         complementary_subcategories=("Teen_Cargo_Pants", "Skate_High_Top_Sneakers"),
         silhouettes=("Oversized Boxy Hoodie", "Washed Heavyweight Pullover", "Zip-Up Street Hoodie"),
         materials=("450gsm Heavy Fleece", "Acid-Wash French Terry", "Brushed Cotton Blend"),
@@ -238,6 +257,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="TEEN_13_19",
         style_cluster="YOUTH_STREETWEAR",
         price_range_usd=(52.0, 118.0),
+        brands=("Volt District", "DriftLab"),
         complementary_subcategories=("Teen_Graphic_Hoodies", "Skate_High_Top_Sneakers"),
         silhouettes=("Parachute Wide Cargo Pants", "Multi-Pocket Utility Cargos", "Drawcord Ripstop Pants"),
         materials=("Cotton Ripstop", "Garment-Washed Twill", "Crinkle Tech Nylon"),
@@ -251,6 +271,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="TEEN_13_19",
         style_cluster="YOUTH_STREETWEAR",
         price_range_usd=(68.0, 155.0),
+        brands=("DriftLab", "Kinetix Street"),
         complementary_subcategories=("Teen_Cargo_Pants", "Teen_Graphic_Hoodies"),
         silhouettes=("Vulcanized Skate High-Tops", "Chunky Suede Mid-Tops", "Colorblock Court Highs"),
         materials=("Abrasion-Resistant Suede", "Heavy Duck Canvas", "Full-Grain Leather"),
@@ -264,6 +285,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="ALL_ADULT",
         style_cluster="ATHLETIC_PERFORMANCE",
         price_range_usd=(110.0, 225.0),
+        brands=("ApexStride", "AeroPulse"),
         complementary_subcategories=("Athletic_Compression_Socks", "Performance_Leggings_Shorts"),
         silhouettes=("Carbon-Plate Tempo Runners", "Max-Cushion Road Trainers", "All-Terrain Trail Shoes"),
         materials=("Engineered Knit Mesh", "PEBA Foam Midsole", "Ripstop Trail Mesh"),
@@ -277,6 +299,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="YOUNG_ADULT_20_34",
         style_cluster="ATHLETIC_PERFORMANCE",
         price_range_usd=(45.0, 118.0),
+        brands=("AeroPulse", "FormFlex"),
         complementary_subcategories=("Running_Shoes", "Athletic_Compression_Socks"),
         silhouettes=("High-Rise Pocket Leggings", "2-in-1 Split Running Shorts", "Seamless Training Tights"),
         materials=("Sweat-Wicking Nylon-Elastane", "Recycled Aero-Mesh", "Four-Way Compression Knit"),
@@ -290,6 +313,7 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
         target_age_group="ALL_ADULT",
         style_cluster="ATHLETIC_PERFORMANCE",
         price_range_usd=(14.0, 38.0),
+        brands=("ApexStride", "FormFlex"),
         complementary_subcategories=("Running_Shoes", "Performance_Leggings_Shorts"),
         silhouettes=("Arch-Support Quarter Socks", "Graduated Calf Compression Socks", "Cushioned No-Show Tabs"),
         materials=("Merino Performance Blend", "CoolMax Microfiber", "Anti-Blister Technical Yarn"),
@@ -298,7 +322,28 @@ SUBCATEGORY_SPECS: tuple[SubcategorySpec, ...] = (
     ),
 )
 
-_EDITION_PREFIXES: tuple[str, str] = ("Apex", "Studio")
+_GENDER_DISPLAY: dict[str, str] = {
+    "FEMALE": "women",
+    "MALE": "men",
+    "UNISEX": "unisex",
+    "KIDS_GIRL": "girls",
+    "KIDS_BOY": "boys",
+}
+
+_AGE_GROUP_DISPLAY: dict[str, str] = {
+    "CHILD_0_12": "children (ages 0-12)",
+    "TEEN_13_19": "teens (ages 13-19)",
+    "YOUNG_ADULT_20_34": "young adults (20-34)",
+    "ADULT_35_54": "adults (35-54)",
+    "ALL_ADULT": "all adults",
+}
+
+_PRICE_CATEGORY_VISUAL_CUES: dict[str, str] = {
+    "BUDGET": "clean everyday value finish",
+    "MID_RANGE": "crisp modern retail finish",
+    "PREMIUM": "refined boutique tailoring and rich material texture",
+    "LUXURY": "bespoke luxury craftsmanship with supple leather or silk sheen",
+}
 
 PERSONA_BLUEPRINTS: tuple[dict[str, Any], ...] = (
     {
@@ -357,13 +402,14 @@ _GEO_COUNTRIES: tuple[str, ...] = ("US", "UK", "DE", "PL", "FR")
 
 
 def generate_product_catalog(
-    volume_base_path: str = "/Volumes/recommender_dev/gold/product_images",
+    volume_base_path: str | None = None,
     reference_time: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Generate 360 curated products across 20 subcategories (18 SKUs each) with 3x3 grid mappings."""
+    """Generate 360 curated products across 20 subcategories with price, price tier, gender/age, brand & description."""
     if len(SUBCATEGORY_SPECS) != CATALOG_NUM_SUBCATEGORIES:
         raise ValueError(f"Expected {CATALOG_NUM_SUBCATEGORIES} subcategories, got {len(SUBCATEGORY_SPECS)}.")
 
+    resolved_volume_base = volume_base_path or RecommenderProjectConfig().product_images_volume_path
     created_ts = reference_time or datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
     products: list[dict[str, Any]] = []
     sku_counter = 1
@@ -371,9 +417,11 @@ def generate_product_catalog(
 
     for spec in SUBCATEGORY_SPECS:
         low_price, high_price = spec.price_range_usd
-        # 2 editions x 3 silhouettes x 3 colors = 18 unique SKUs per subcategory (2 x 3x3 grids)
+        gender_label = _GENDER_DISPLAY.get(spec.target_gender, spec.target_gender.lower())
+        age_label = _AGE_GROUP_DISPLAY.get(spec.target_age_group, spec.target_age_group.lower())
+        # 2 brand editions x 3 silhouettes x 3 colors = 18 unique SKUs per subcategory (2 x 3x3 grids)
         subcat_slug = spec.subcategory.lower()
-        for edition_idx, edition_prefix in enumerate(_EDITION_PREFIXES):
+        for edition_idx, brand_name in enumerate(spec.brands):
             grid_suffix = "a" if edition_idx == 0 else "b"
             grid_batch_name = f"grid_{grid_counter:02d}_{subcat_slug}_{grid_suffix}"
             grid_counter += 1
@@ -393,26 +441,31 @@ def generate_product_catalog(
                         CATALOG_SKUS_PER_SUBCATEGORY - 1
                     )
                     unit_price = round(low_price + (high_price - low_price) * price_fraction, 2)
+                    price_category = classify_price_category(unit_price)
+                    price_tier_prose = price_category.lower().replace("_", "-")
 
-                    product_name = f"{edition_prefix} {color_name} {material} {silhouette}"
+                    product_name = f"{brand_name} {color_name} {material} {silhouette}"
                     product_description = (
-                        f"{color_name} {silhouette.lower()} crafted in {material.lower()} for {spec.use_case_blurb}."
+                        f"{brand_name} {price_tier_prose} {color_name.lower()} {silhouette.lower()} crafted in "
+                        f"{material.lower()} for {gender_label} ({age_label}), built for {spec.use_case_blurb}."
                     )
 
                     products.append(
                         {
                             "product_id": product_id,
                             "product_name": product_name,
+                            "brand": brand_name,
                             "category": spec.category,
                             "subcategory": spec.subcategory,
                             "target_gender": spec.target_gender,
                             "target_age_group": spec.target_age_group,
                             "style_cluster": spec.style_cluster,
                             "unit_price_usd": unit_price,
+                            "price_category": price_category,
                             "color_palette_hex": color_hex,
                             "complementary_subcategories": list(spec.complementary_subcategories),
                             "product_description": product_description,
-                            "image_volume_path": f"{volume_base_path.rstrip('/')}/{product_id}.webp",
+                            "image_volume_path": f"{resolved_volume_base.rstrip('/')}/{product_id}.webp",
                             "grid_batch_id": f"{grid_batch_name}:r{row_num}c{col_num}",
                             "grid_sheet_name": grid_batch_name,
                             "grid_row": row_num,
@@ -459,7 +512,7 @@ def generate_user_personas(
 
 
 def build_gemini_grid_prompts(products: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Group 360 products into 40 numbered 3x3 Gemini WebUI contact-sheet studio prompts."""
+    """Group 360 products into 40 numbered 3x3 Gemini studio contact-sheet prompts using full product properties."""
     sheets: dict[str, list[dict[str, Any]]] = {}
     for item in products:
         sheet_name = str(item.get("grid_sheet_name") or str(item["grid_batch_id"]).split(":")[0])
@@ -471,26 +524,48 @@ def build_gemini_grid_prompts(products: list[dict[str, Any]]) -> list[dict[str, 
         if len(sheet_items) != 9:
             raise ValueError(f"Grid sheet {sheet_name} must contain exactly 9 items, found {len(sheet_items)}.")
 
+        first = sheet_items[0]
+        brand = str(first.get("brand", ""))
+        gender_label = _GENDER_DISPLAY.get(str(first.get("target_gender", "UNISEX")), "unisex")
+        age_label = _AGE_GROUP_DISPLAY.get(str(first.get("target_age_group", "ALL_ADULT")), "all adults")
+        price_tiers = sorted({str(p.get("price_category", "MID_RANGE")) for p in sheet_items})
+        min_price = min(float(p.get("unit_price_usd", 0.0)) for p in sheet_items)
+        max_price = max(float(p.get("unit_price_usd", 0.0)) for p in sheet_items)
+
+        row_names = ("Top row left to right", "Middle row left to right", "Bottom row left to right")
         rows_text: list[str] = []
         for row_idx in range(3):
             row_slice = sheet_items[row_idx * 3 : (row_idx + 1) * 3]
-            numbered = ", ".join(
-                f"({row_idx * 3 + col_idx + 1}) {p['product_name']}" for col_idx, p in enumerate(row_slice)
-            )
-            rows_text.append(f"Row {row_idx + 1}: {numbered}.")
+            described_items: list[str] = []
+            for p in row_slice:
+                tier = str(p.get("price_category", "MID_RANGE"))
+                visual_cue = _PRICE_CATEGORY_VISUAL_CUES.get(tier, "crisp retail finish")
+                described_items.append(f"{p['product_name']} ({tier} tier, {visual_cue}) — {p['product_description']}")
+            described = "; ".join(described_items)
+            rows_text.append(f"{row_names[row_idx]}: {described}.")
 
         prompt = (
-            "A clean 3x3 e-commerce catalog grid on a pure solid white (#FFFFFF) background with even spacing "
-            "and no borders, no grid lines, and no text. "
+            f"A clean 3x3 e-commerce studio catalog grid on a pure solid white (#FFFFFF) background with even "
+            f"margins, strictly aligned 3 columns by 3 rows. Absolutely zero text, zero captions, zero numbers, "
+            f"zero price tags, zero labels, zero borders, and zero grid lines anywhere in the image. Pure visual "
+            f"product photography only. Collection aesthetic: {brand} {first['subcategory'].replace('_', ' ')} "
+            f"for {gender_label} ({age_label}), {'/'.join(price_tiers)} tier positioning. "
             + " ".join(rows_text)
-            + " Studio product photography, crisp centered items, soft natural shadow strictly beneath each product."
+            + " Crisp studio lighting, centered isolated garments or footwear pairs on pure white, "
+            "subtle soft natural contact shadow strictly beneath each product."
         )
         prompt_entries.append(
             {
                 "grid_sheet_name": sheet_name,
                 "filename": f"{sheet_name}.png",
-                "category": sheet_items[0]["category"],
-                "subcategory": sheet_items[0]["subcategory"],
+                "brand": brand,
+                "category": first["category"],
+                "subcategory": first["subcategory"],
+                "target_gender": first["target_gender"],
+                "target_age_group": first["target_age_group"],
+                "price_categories": price_tiers,
+                "min_price_usd": min_price,
+                "max_price_usd": max_price,
                 "product_ids": [p["product_id"] for p in sheet_items],
                 "prompt": prompt,
             }
@@ -501,14 +576,14 @@ def build_gemini_grid_prompts(products: list[dict[str, Any]]) -> list[dict[str, 
 def export_catalog_manifest_and_prompts(
     manifest_path: Path,
     prompts_path: Path,
-    volume_base_path: str = "/Volumes/recommender_dev/gold/product_images",
+    volume_base_path: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Write deterministic `catalog_manifest.json` and 40-prompt `gemini_grid_prompts.md` to disk."""
     products = generate_product_catalog(volume_base_path=volume_base_path)
     prompt_entries = build_gemini_grid_prompts(products)
 
     manifest_payload = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "catalog_size": len(products),
         "grid_count": len(prompt_entries),
         "tiles_per_grid": 9,
@@ -523,18 +598,19 @@ def export_catalog_manifest_and_prompts(
     manifest_path.write_text(json.dumps(manifest_payload, indent=2), encoding="utf-8")
 
     md_lines = [
-        "# Gemini WebUI 3×3 Catalog Grid Prompts (40 Grids → 360 SKUs)",
+        "# Gemini 3×3 Catalog Grid Prompts (40 Grids → 360 SKUs)",
         "",
-        "Generate each square 1024×1024 image in your local Gemini WebUI subscription and save it to",
-        "`assets/raw_grids/<filename>`, then run `python scripts/slice_product_grids.py` to slice",
-        "all 360 `256×256` WebP thumbnails (~4–5 MB total).",
+        "Generate each square 1:1 image with Gemini using the product properties (brand, price, price category,",
+        "gender/age group, and short description) and save to `assets/raw_grids/<filename>`, then run",
+        "`python scripts/slice_product_grids.py` to slice all 360 `256×256` WebP thumbnails.",
         "",
     ]
     for idx, entry in enumerate(prompt_entries, start=1):
         sku_range = f"{entry['product_ids'][0]}..{entry['product_ids'][-1]}"
         md_lines.extend(
             [
-                f"## {idx:02d}. `{entry['filename']}` — {entry['category']} / {entry['subcategory']} ({sku_range})",
+                f"## {idx:02d}. `{entry['filename']}` — {entry['brand']} · {entry['category']} / "
+                f"{entry['subcategory']} ({entry['target_gender']} · {entry['target_age_group']}, {sku_range})",
                 "",
                 "```text",
                 entry["prompt"],
@@ -552,8 +628,11 @@ def render_fallback_product_svg(product: dict[str, Any]) -> str:
     """Render a crisp deterministic 256x256 studio fallback SVG card for a product SKU."""
     product_id = html.escape(str(product.get("product_id", "PRD-000")))
     product_name = html.escape(str(product.get("product_name", "Catalog Item")))
+    brand = html.escape(str(product.get("brand", "Catalog")))
     subcategory = html.escape(str(product.get("subcategory", "General")).replace("_", " "))
-    category = html.escape(str(product.get("category", "Catalog")).replace("_", " "))
+    gender = html.escape(str(product.get("target_gender", "UNISEX")))
+    age_group = html.escape(str(product.get("target_age_group", "ALL_ADULT")))
+    price_category = html.escape(str(product.get("price_category", "MID_RANGE")).replace("_", " "))
     accent_hex = html.escape(str(product.get("color_palette_hex", "#1E3A5F")))
     price_usd = float(product.get("unit_price_usd", 0.0))
 
@@ -561,15 +640,17 @@ def render_fallback_product_svg(product: dict[str, Any]) -> str:
     return (
         '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">'
         '<rect width="256" height="256" rx="18" fill="#FFFFFF"/>'
-        f'<rect x="12" y="12" width="232" height="148" rx="14" fill="{accent_hex}" fill-opacity="0.14"/>'
-        f'<circle cx="128" cy="86" r="44" fill="{accent_hex}"/>'
-        f'<text x="128" y="92" text-anchor="middle" font-family="Arial, sans-serif" '
-        f'font-size="16" font-weight="700" fill="#FFFFFF">{product_id}</text>'
-        f'<text x="128" y="182" text-anchor="middle" font-family="Arial, sans-serif" '
-        f'font-size="11" font-weight="600" fill="#64748B">{category} · {subcategory}</text>'
+        f'<rect x="12" y="12" width="232" height="134" rx="14" fill="{accent_hex}" fill-opacity="0.14"/>'
+        f'<circle cx="128" cy="78" r="40" fill="{accent_hex}"/>'
+        f'<text x="128" y="84" text-anchor="middle" font-family="Arial, sans-serif" '
+        f'font-size="15" font-weight="700" fill="#FFFFFF">{product_id}</text>'
+        f'<text x="128" y="166" text-anchor="middle" font-family="Arial, sans-serif" '
+        f'font-size="10" font-weight="600" fill="#64748B">{brand} · {subcategory}</text>'
+        f'<text x="128" y="186" text-anchor="middle" font-family="Arial, sans-serif" '
+        f'font-size="12" font-weight="700" fill="#0F172A">{short_title}</text>'
         f'<text x="128" y="206" text-anchor="middle" font-family="Arial, sans-serif" '
-        f'font-size="13" font-weight="700" fill="#0F172A">{short_title}</text>'
+        f'font-size="10" font-weight="600" fill="#475569">{gender} · {age_group}</text>'
         f'<text x="128" y="232" text-anchor="middle" font-family="Arial, sans-serif" '
-        f'font-size="14" font-weight="700" fill="{accent_hex}">${price_usd:.2f}</text>'
+        f'font-size="13" font-weight="700" fill="{accent_hex}">${price_usd:.2f} · {price_category}</text>'
         "</svg>"
     )

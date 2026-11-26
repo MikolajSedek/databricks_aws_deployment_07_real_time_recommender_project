@@ -12,6 +12,17 @@ from typing import Any
 _CHANNELS: tuple[str, ...] = ("WEB_DESKTOP", "MOBILE_IOS", "MOBILE_ANDROID")
 _CHANNEL_WEIGHTS: tuple[float, ...] = (0.38, 0.34, 0.28)
 
+# Simulation transition probabilities and dwell second defaults with clear rationale
+DEFAULT_PROB_SEARCH: float = 0.72  # Probability that user begins session with explicit search
+DEFAULT_PROB_ANCHOR_CLICK: float = 0.68  # Probability of clicking on anchor product
+DEFAULT_MIN_SAME_SUBCAT_VIEWS: int = 1  # Minimum peer views in same subcategory
+DEFAULT_MAX_SAME_SUBCAT_VIEWS: int = 3  # Maximum peer views in same subcategory
+DEFAULT_PROB_COMPLEMENTARY_OUTFIT: float = 0.58  # Probability of cross-viewing complementary subcats
+DEFAULT_PROB_WISHLIST_THRESHOLD: float = 0.14  # Cumulative probability cutoff for add-to-wishlist
+DEFAULT_PROB_CART_THRESHOLD: float = 0.42  # Cumulative probability cutoff for add-to-cart
+DEFAULT_PROB_CART_TO_PURCHASE_START: float = 0.45  # Conditional probability of proceeding from cart to checkout
+DEFAULT_PROB_PURCHASE_START_TO_FINISH: float = 0.72  # Conditional probability of finalizing checkout
+
 
 def _index_products_by_subcategory(products: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """Group catalog products by subcategory for O(1) session sampling."""
@@ -105,30 +116,22 @@ def _make_event_record(
     }
 
 
-def simulate_user_session(
+def _simulate_discovery_phase(
+    *,
     user: dict[str, Any],
-    products_by_subcat: dict[str, list[dict[str, Any]]],
-    session_start: datetime,
+    anchor_product: dict[str, Any],
+    anchor_subcat: str,
+    session_id: str,
+    channel: str,
+    cursor_ts: datetime,
     rng: random.Random,
-    recent_purchased_subcat: str | None = None,
-) -> tuple[list[dict[str, Any]], str | None]:
-    """Simulate a single realistic Markov-chain shopping session with co-viewing and cross-sell transitions."""
-    anchor_subcat = _sample_session_anchor_subcategory(user, products_by_subcat, recent_purchased_subcat, rng)
-    budget_mult = float(user.get("budget_multiplier", 1.0))
-    channel = rng.choices(_CHANNELS, weights=_CHANNEL_WEIGHTS, k=1)[0]
-    session_id = f"SES-{uuid.uuid4().hex[:12]}"
-
-    anchor_pool = products_by_subcat[anchor_subcat]
-    anchor_product = _pick_product_with_budget_affinity(anchor_pool, budget_mult, rng)
-
+    prob_search: float = DEFAULT_PROB_SEARCH,
+    prob_click: float = DEFAULT_PROB_ANCHOR_CLICK,
+) -> tuple[list[dict[str, Any]], datetime]:
+    """Simulate initial keyword search and anchor click discovery events."""
     events: list[dict[str, Any]] = []
-    cursor_ts = session_start
-    seen_ids: set[str] = {str(anchor_product["product_id"])}
-    purchased_subcat: str | None = None
-
-    # 1. Initial discovery: Search -> Click on anchor item
     query_terms = anchor_subcat.replace("_", " ").lower()
-    if rng.random() < 0.72:
+    if rng.random() < prob_search:
         events.append(
             _make_event_record(
                 user=user,
@@ -142,7 +145,7 @@ def simulate_user_session(
         )
         cursor_ts += timedelta(seconds=rng.randint(8, 35))
 
-    if rng.random() < 0.68 or not events:
+    if rng.random() < prob_click or not events:
         events.append(
             _make_event_record(
                 user=user,
@@ -154,14 +157,29 @@ def simulate_user_session(
             )
         )
         cursor_ts += timedelta(seconds=rng.randint(12, 60))
+    return events, cursor_ts
 
-    # 2. Within-session substitutable co-viewing (2-4 items in same subcategory)
-    same_subcat_views = rng.randint(1, 3)
-    session_viewed_products: list[dict[str, Any]] = [anchor_product]
-    for _ in range(same_subcat_views):
+
+def _simulate_substitutable_views(
+    *,
+    user: dict[str, Any],
+    anchor_pool: list[dict[str, Any]],
+    budget_mult: float,
+    session_id: str,
+    channel: str,
+    cursor_ts: datetime,
+    seen_ids: set[str],
+    rng: random.Random,
+    min_views: int = DEFAULT_MIN_SAME_SUBCAT_VIEWS,
+    max_views: int = DEFAULT_MAX_SAME_SUBCAT_VIEWS,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], datetime]:
+    """Simulate within-session substitutable co-viewing across peer products in same subcategory."""
+    events: list[dict[str, Any]] = []
+    viewed: list[dict[str, Any]] = []
+    for _ in range(rng.randint(min_views, max_views)):
         peer = _pick_product_with_budget_affinity(anchor_pool, budget_mult, rng, exclude_ids=seen_ids)
         seen_ids.add(str(peer["product_id"]))
-        session_viewed_products.append(peer)
+        viewed.append(peer)
         events.append(
             _make_event_record(
                 user=user,
@@ -173,10 +191,27 @@ def simulate_user_session(
             )
         )
         cursor_ts += timedelta(seconds=rng.randint(15, 75))
+    return events, viewed, cursor_ts
 
-    # 3. Complementary outfit co-viewing (1-2 items in complementary subcategories, e.g. shoes -> trousers)
+
+def _simulate_complementary_views(
+    *,
+    user: dict[str, Any],
+    anchor_product: dict[str, Any],
+    products_by_subcat: dict[str, list[dict[str, Any]]],
+    budget_mult: float,
+    session_id: str,
+    channel: str,
+    cursor_ts: datetime,
+    seen_ids: set[str],
+    rng: random.Random,
+    prob_comp: float = DEFAULT_PROB_COMPLEMENTARY_OUTFIT,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], datetime]:
+    """Simulate complementary outfit co-viewing across related subcategories."""
+    events: list[dict[str, Any]] = []
+    viewed: list[dict[str, Any]] = []
     comp_subcats = [s for s in anchor_product.get("complementary_subcategories", []) if s in products_by_subcat]
-    if comp_subcats and rng.random() < 0.58:
+    if comp_subcats and rng.random() < prob_comp:
         num_comp = rng.randint(1, 2)
         for _ in range(num_comp):
             comp_subcat = rng.choice(comp_subcats)
@@ -184,7 +219,7 @@ def simulate_user_session(
                 products_by_subcat[comp_subcat], budget_mult, rng, exclude_ids=seen_ids
             )
             seen_ids.add(str(comp_item["product_id"]))
-            session_viewed_products.append(comp_item)
+            viewed.append(comp_item)
             events.append(
                 _make_event_record(
                     user=user,
@@ -196,11 +231,29 @@ def simulate_user_session(
                 )
             )
             cursor_ts += timedelta(seconds=rng.randint(15, 65))
+    return events, viewed, cursor_ts
 
-    # 4. Funnel progression: Click -> Wishlist/Cart -> Purchase Started -> Purchased
+
+def _simulate_funnel_progression(
+    *,
+    user: dict[str, Any],
+    session_viewed_products: list[dict[str, Any]],
+    session_id: str,
+    channel: str,
+    cursor_ts: datetime,
+    rng: random.Random,
+    wishlist_threshold: float = DEFAULT_PROB_WISHLIST_THRESHOLD,
+    cart_threshold: float = DEFAULT_PROB_CART_THRESHOLD,
+    cart_to_checkout_prob: float = DEFAULT_PROB_CART_TO_PURCHASE_START,
+    checkout_to_finish_prob: float = DEFAULT_PROB_PURCHASE_START_TO_FINISH,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Simulate funnel progression from views to wishlist, cart, or purchase."""
     chosen_item = rng.choice(session_viewed_products)
     funnel_roll = rng.random()
-    if funnel_roll < 0.14:
+    events: list[dict[str, Any]] = []
+    purchased_subcat: str | None = None
+
+    if funnel_roll < wishlist_threshold:
         events.append(
             _make_event_record(
                 user=user,
@@ -211,7 +264,7 @@ def simulate_user_session(
                 channel=channel,
             )
         )
-    elif funnel_roll < 0.42:
+    elif funnel_roll < cart_threshold:
         events.append(
             _make_event_record(
                 user=user,
@@ -223,7 +276,7 @@ def simulate_user_session(
             )
         )
         cursor_ts += timedelta(seconds=rng.randint(20, 90))
-        if rng.random() < 0.45:
+        if rng.random() < cart_to_checkout_prob:
             events.append(
                 _make_event_record(
                     user=user,
@@ -235,7 +288,7 @@ def simulate_user_session(
                 )
             )
             cursor_ts += timedelta(seconds=rng.randint(15, 60))
-            if rng.random() < 0.72:
+            if rng.random() < checkout_to_finish_prob:
                 events.append(
                     _make_event_record(
                         user=user,
@@ -247,7 +300,75 @@ def simulate_user_session(
                     )
                 )
                 purchased_subcat = str(chosen_item["subcategory"])
+    return events, purchased_subcat
 
+
+def simulate_user_session(
+    user: dict[str, Any],
+    products_by_subcat: dict[str, list[dict[str, Any]]],
+    session_start: datetime,
+    rng: random.Random,
+    recent_purchased_subcat: str | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Simulate a single realistic Markov-chain shopping session by composing discovery, views, and funnel."""
+    anchor_subcat = _sample_session_anchor_subcategory(user, products_by_subcat, recent_purchased_subcat, rng)
+    budget_mult = float(user.get("budget_multiplier", 1.0))
+    channel = rng.choices(_CHANNELS, weights=_CHANNEL_WEIGHTS, k=1)[0]
+    session_id = f"SES-{uuid.uuid4().hex[:12]}"
+
+    anchor_pool = products_by_subcat[anchor_subcat]
+    anchor_product = _pick_product_with_budget_affinity(anchor_pool, budget_mult, rng)
+    seen_ids: set[str] = {str(anchor_product["product_id"])}
+    session_viewed_products: list[dict[str, Any]] = [anchor_product]
+    events: list[dict[str, Any]] = []
+
+    disc_events, cursor_ts = _simulate_discovery_phase(
+        user=user,
+        anchor_product=anchor_product,
+        anchor_subcat=anchor_subcat,
+        session_id=session_id,
+        channel=channel,
+        cursor_ts=session_start,
+        rng=rng,
+    )
+    events.extend(disc_events)
+
+    sub_events, sub_viewed, cursor_ts = _simulate_substitutable_views(
+        user=user,
+        anchor_pool=anchor_pool,
+        budget_mult=budget_mult,
+        session_id=session_id,
+        channel=channel,
+        cursor_ts=cursor_ts,
+        seen_ids=seen_ids,
+        rng=rng,
+    )
+    events.extend(sub_events)
+    session_viewed_products.extend(sub_viewed)
+
+    comp_events, comp_viewed, cursor_ts = _simulate_complementary_views(
+        user=user,
+        anchor_product=anchor_product,
+        products_by_subcat=products_by_subcat,
+        budget_mult=budget_mult,
+        session_id=session_id,
+        channel=channel,
+        cursor_ts=cursor_ts,
+        seen_ids=seen_ids,
+        rng=rng,
+    )
+    events.extend(comp_events)
+    session_viewed_products.extend(comp_viewed)
+
+    funnel_events, purchased_subcat = _simulate_funnel_progression(
+        user=user,
+        session_viewed_products=session_viewed_products,
+        session_id=session_id,
+        channel=channel,
+        cursor_ts=cursor_ts,
+        rng=rng,
+    )
+    events.extend(funnel_events)
     return events, purchased_subcat
 
 

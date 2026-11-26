@@ -1,22 +1,20 @@
 ---
 name: pyspark-style-guide
 description: "Authoritative skill and coding standards for writing idiomatic, performant, and testable PySpark code on Databricks Lakehouse, combining the Palantir PySpark Style Guide and Mikołaj Sędek's Lakehouse PySpark engineering principles."
-compatibility: "PySpark (>= 3.4, >= 4.0), Databricks Runtime, Lakeflow Declarative Pipelines"
+compatibility: "PySpark (>= 3.4, >= 4.0), Databricks Runtime (>= 15.4 LTS, >= 16.x)"
 metadata:
-  version: "2.0.0"
-category: Python & PySpark Engineering
+  version: "2.1.0"
+category: Data Engineering
 tags:
   - pyspark
   - palantir-style-guide
-  - mikolaj-sedek
+  - functional-pyspark
   - withColumns
-  - column-first-design
-  - functional-programming
-  - lakehouse
-  - clean-code
+  - databricks
+  - catalyst-optimizer
 ---
 
-# PySpark Lakehouse Style Guide & Engineering Standards (v2.0)
+# PySpark Lakehouse Style Guide (v2.1)
 
 This skill is the authoritative engineering reference for authoring, reviewing, and refactoring PySpark code on the Databricks Lakehouse. It synthesizes the complete **Palantir Foundry PySpark Style Guide** (`https://www.palantir.com/docs/foundry/transforms-python-spark/pyspark-style-guide`) and **Mikołaj Sędek's Functional PySpark Architecture** (*"How to write really good PySpark code"*, `https://medium.com/@mikoajsdek/how-to-write-really-good-pyspark-code-ca2e8781952d`).
 
@@ -51,7 +49,9 @@ This skill is the authoritative engineering reference for authoring, reviewing, 
    - Never call `.collect()`, `.first()`, `.head()`, `.take()`, or `.show()` inside pipeline transformations.
    - Avoid Python UDFs in favor of native `pyspark.sql.functions` and Higher-Order Functions (`F.transform`, `F.filter`, `F.aggregate`).
 10. **Strict File & Function Size Limits**:
-    - Keep files under **250 lines** and individual functions under **70 lines** (ideally 15–35 lines). Separate Data Vault and Kimball DWH pipelines into dedicated modular files.
+     - Keep files under **250 lines** and individual functions under **70 lines** (ideally 15–35 lines). Cyclomatic complexity must remain < 10.
+     - Decompose complex functions into composable steps via `.transform()`. Avoid multi-level nested loops.
+     - Avoid magic numbers and strings; parameterize all thresholds, weights, and multipliers with defaults and comments.
 
 ---
 
@@ -107,7 +107,9 @@ def attach_column_descriptions(df: DataFrame, descriptions: dict[str, str]) -> D
     """Attach Unity Catalog comments to all columns in a single .select() projection."""
     return df.select(
         *[
-            F.col(c).alias(c, metadata={"comment": descriptions.get(c, f"Governed attribute {c}.")})
+            F.col(c).alias(c, metadata={"comment": descriptions[c]})
+            if c in descriptions
+            else F.col(c)
             for c in df.columns
         ]
     )
@@ -115,65 +117,54 @@ def attach_column_descriptions(df: DataFrame, descriptions: dict[str, str]) -> D
 
 ---
 
-## 3. Operate on `Column` Objects, Not `DataFrame` Objects (Palantir Pattern)
+## 3. Two-Tier Functional Architecture: Column vs. DataFrame
 
-### 3.1 Write Helper Functions That Accept & Return `Column` Objects
-Instead of writing helpers that mutate a `DataFrame` one column at a time, write composable `Column -> Column` builders:
+Group transformations into two distinct conceptual tiers:
 
-```python
-from pyspark.sql import Column, functions as F
-
-def calc_net_amount(gross_col: Column, discount_col: Column, tax_col: Column) -> Column:
-    """Compute net amount as (gross - discount + tax) rounded to 2 decimals."""
-    return F.round(gross_col - discount_col + tax_col, 2)
-
-def calc_discount_pct(gross_col: Column, discount_col: Column) -> Column:
-    """Compute percentage discount relative to gross amount."""
-    has_positive_gross = gross_col > F.lit(0.0)
-    return F.when(has_positive_gross, F.round((discount_col / gross_col) * F.lit(100.0), 2)).otherwise(F.lit(0.0))
-
-def classify_order_tier(net_col: Column) -> Column:
-    """Classify order value tier from net revenue."""
-    is_high = net_col >= F.lit(250.0)
-    is_medium = net_col >= F.lit(100.0)
-    return (
-        F.when(is_high, F.lit("HIGH_VALUE"))
-        .when(is_medium, F.lit("MEDIUM_VALUE"))
-        .otherwise(F.lit("STANDARD_VALUE"))
-    )
-```
-
-### 3.2 Delay Attaching Columns & Never Shadow Existing Column Names Unintentionally
-Build `Column` expressions as local variables and attach them once via `.withColumns({...})`:
+1. **Tier 1 — `Column -> Column` Builders**: Pure expressions that encapsulate business logic, math formulas, string formatting, or conditional classifications. They have zero dependencies on a specific DataFrame schema and are trivially unit-tested.
+2. **Tier 2 — `DataFrame -> DataFrame` Step Functions**: Pure transformation steps that consume and return a `DataFrame`. They apply Tier 1 expressions via `.withColumns()` or `.select()`, and filter rows.
 
 ```python
-def enrich_order_metrics(df: DataFrame) -> DataFrame:
-    """Attach derived financial metrics to orders in a single projection."""
-    net_amt = calc_net_amount(F.col("gross_amount"), F.col("discount_amount"), F.col("tax_amount"))
+# Tier 1: Pure Column expressions
+def calc_net_revenue_col(gross_col: str, discount_col: str) -> Column:
+    """Compute net revenue after deducting discount amount."""
+    return F.round(F.col(gross_col) - F.coalesce(F.col(discount_col), F.lit(0.0)), 2)
+
+def is_churn_candidate_col(days_since_last_order_col: str, max_inactivity_days: int = 90) -> Column:
+    """Flag customer as churn candidate when inactive beyond threshold."""
+    return (F.col(days_since_last_order_col) >= F.lit(max_inactivity_days)).cast("integer")
+
+# Tier 2: DataFrame step function
+def derive_order_financial_metrics(df: DataFrame) -> DataFrame:
+    """Derive financial metrics and churn indicators across orders."""
     return df.withColumns(
         {
-            "net_amount": net_amt,
-            "order_date": F.to_date(F.col("order_timestamp")),
+            "net_revenue": calc_net_revenue_col("gross_amount", "discount_amount"),
+            "is_churn_candidate": is_churn_candidate_col("days_since_last_order"),
         }
     )
 ```
 
 ---
 
-## 4. Pipeline Composition with `.transform()` and `functools.reduce`
+## 4. Pipeline Composition via `.transform()`
 
-Decompose multi-step transformations into small, single-purpose functions (each doing **one** thing: filtering, normalizing columns, deduplicating, or projecting) and compose them declaratively:
+Chain Tier 2 step functions linearly using PySpark's native `.transform()` method instead of nesting function calls `f(g(h(df)))`:
 
 ```python
-from functools import reduce
-from typing import Callable
-from pyspark.sql import DataFrame
+def filter_non_empty_user_keys(df: DataFrame) -> DataFrame:
+    """Filter out rows missing essential user identifier."""
+    return df.filter(F.col("user_id").isNotNull() & (F.trim(F.col("user_id")) != F.lit("")))
 
-TransformFn = Callable[[DataFrame], DataFrame]
-
-def compose_transforms(df: DataFrame, steps: tuple[TransformFn, ...]) -> DataFrame:
-    """Apply an ordered tuple of pure DataFrame transformations using functools.reduce."""
-    return reduce(lambda acc_df, fn: acc_df.transform(fn), steps, df)
+def deduplicate_users_by_latest_update(df: DataFrame) -> DataFrame:
+    """Deduplicate users keeping the latest updated_at record per user_id."""
+    from pyspark.sql.window import Window
+    window_spec = Window.partitionBy("user_id").orderBy(F.col("updated_at").desc_nulls_last())
+    return (
+        df.withColumns({"_row_num": F.row_number().over(window_spec)})
+        .filter(F.col("_row_num") == F.lit(1))
+        .drop("_row_num")
+    )
 
 def clean_users_df(df: DataFrame) -> DataFrame:
     """Execute the complete user cleaning pipeline via composable atomic steps."""
@@ -187,35 +178,80 @@ def clean_users_df(df: DataFrame) -> DataFrame:
 
 ---
 
-## 5. Refactoring Complex Logical Predicates
+## 5. Refactoring Complex Logical Operations (Palantir Style Guide)
 
-Never inline more than 3 boolean conditions inside `.filter()` or `F.when()`. Extract named predicate `Column` variables first:
+Avoid inlining more than 3 boolean sub-expressions inside `.filter()` or `F.when()`. Break complex predicates into descriptive, named boolean `Column` variables. This eliminates parenthesis soup, surfaces intent, and avoids repeating sub-conditions across branches:
 
 ```python
-# BAD: Unreadable nested boolean predicate
+# BAD: Unreadable nested boolean expression with duplicated sub-conditions
 df = df.filter(
-    F.col("order_id").isNotNull()
-    & F.col("user_id").isNotNull()
-    & F.col("product_id").isNotNull()
-    & (F.col("quantity") > 0)
-    & (F.col("gross_amount") >= 0.0)
+    (
+        (F.col("status") == F.lit("ACTIVE"))
+        & (F.col("country").isin("US", "CA"))
+        & (F.col("score") > F.lit(0.75))
+    )
+    | (
+        (F.col("status") == F.lit("ACTIVE"))
+        & (F.col("is_internal") == F.lit(True))
+    )
 )
 
-# GOOD: Named Column predicates combined cleanly
-def filter_valid_order_rows(df: DataFrame) -> DataFrame:
-    """Retain orders with non-null business keys and valid positive quantities/amounts."""
-    has_required_keys = (
-        F.col("order_id").isNotNull()
-        & F.col("user_id").isNotNull()
-        & F.col("product_id").isNotNull()
-    )
-    has_valid_measures = (F.col("quantity") > 0) & (F.col("gross_amount") >= 0.0)
-    return df.filter(has_required_keys & has_valid_measures)
+# GOOD: Factor into named boolean Column variables and combine cleanly
+is_active = F.col("status") == F.lit("ACTIVE")
+is_qualifying_geo = F.col("country").isin("US", "CA") & (F.col("score") > F.lit(0.75))
+is_internal = F.col("is_internal") == F.lit(True)
+
+df = df.filter(is_active & (is_qualifying_geo | is_internal))
 ```
 
 ---
 
-## 6. Explicit Schema Contracts & `StructType` Nullability
+## 6. Limiting Chaining of Expressions & Isolating Contexts (Palantir Style Guide)
+
+Avoid chaining heterogeneous operations (`.select`, `.filter`, `.withColumns`, `.join`) in one long multi-line expression. Isolate operations into distinct, sequential steps by logical concern:
+
+1. **Step 1: Input selection & filtering**: Prune unnecessary columns and rows early.
+2. **Step 2: Derivations & calculations**: Apply `.withColumns({...})` transformations.
+3. **Step 3: Joins & lookups**: Enrich with broadcast dimensions or lookup tables.
+4. **Step 4: Final output contract**: Project the final schema order with `.select(...)`.
+
+```python
+# BAD: Monolithic 12-line chain mixing filtering, withColumns, joins, and select
+scored_df = (
+    events_df.filter(F.col("event_type") == "PURCHASE")
+    .withColumns({"event_weight": F.lit(1.0)})
+    .join(products_df, on="product_id", how="inner")
+    .join(users_df, on="user_id", how="left")
+    .withColumns({"adjusted_score": F.col("event_weight") * F.col("user_multiplier")})
+    .select("user_id", "product_id", "adjusted_score")
+)
+
+# GOOD: Contexts isolated into sequential steps with clear DataFrame variable names
+purchase_events_df = events_df.filter(F.col("event_type") == "PURCHASE").withColumns(
+    {"event_weight": F.lit(1.0)}
+)
+
+joined_df = (
+    purchase_events_df.join(products_df, on="product_id", how="inner")
+    .join(users_df, on="user_id", how="left")
+)
+
+scored_df = joined_df.withColumns(
+    {"adjusted_score": F.col("event_weight") * F.col("user_multiplier")}
+)
+
+final_df = scored_df.select("user_id", "product_id", "adjusted_score")
+```
+
+Rules:
+- Never use backslashes (`\`) for line continuations; wrap multi-line expressions in parentheses.
+- Keep individual method chains to $\le 3\text{--}5$ operations per logical concern.
+- Assign intermediate DataFrames to descriptive variable names (`filtered_df`, `joined_df`, `scored_df`).
+- Extract longer transformation sequences into composable step functions via `.transform()`.
+
+---
+
+## 7. Explicit Schema Contracts & `StructType` Nullability
 
 1. **Mandatory vs. Nullable Fields in `StructType`**:
    - Primary keys, foreign keys, timestamps, and core measures must specify `nullable=False`.
@@ -227,12 +263,12 @@ def filter_valid_order_rows(df: DataFrame) -> DataFrame:
 
 ---
 
-## 7. Code Review Checklist (Validation Gate)
+## 8. Code Review Checklist (Validation Gate)
 
 Before approving any PySpark module, verify:
 - [ ] **Zero chained `.withColumn()` calls**: Are all multi-column additions/modifications wrapped in `.withColumns({...})`?
 - [ ] **Zero `for` loops mutating a DataFrame**: Are column loops replaced with `.select(*[...])` list comprehensions or `.withColumns({...})` dictionary comprehensions?
-- [ ] **Short transformation chains**: Is every method chain $\le 5$ operations, separated by logical concern (filter vs. compute vs. join vs. select)?
+- [ ] **Short transformation chains**: Is every method chain $\le 3\text{--}5$ operations, separated by logical concern (filter vs. compute vs. join vs. select)?
 - [ ] **`Column`-level helper functions**: Are reusable calculations written as `Column -> Column` functions rather than `DataFrame -> DataFrame` wrappers?
 - [ ] **Named boolean predicates**: Are complex `.filter()` and `F.when()` expressions factored into named `Column` variables?
 - [ ] **Explicit `how=` on all `.join()` calls**: Are all joins using explicit `how="inner"` or `how="left"`, with zero right joins?

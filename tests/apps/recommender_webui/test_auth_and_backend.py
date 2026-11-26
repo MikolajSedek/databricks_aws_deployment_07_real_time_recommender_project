@@ -1,14 +1,19 @@
-"""Unit tests for the workspace-private Databricks Apps Dash WebUI auth guard, image cache, and mock backend."""
+"""Unit & security tests for the workspace-private Databricks Apps Dash WebUI."""
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pytest_mock import MockerFixture
 
-_WEBUI_DIR = Path(__file__).resolve().parents[3] / "src" / "apps" / "recommender_webui"
+from src.python.modules.utils.config import PRICE_CATEGORIES
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_WEBUI_DIR = _REPO_ROOT / "src" / "apps" / "recommender_webui"
 if str(_WEBUI_DIR) not in sys.path:
     sys.path.insert(0, str(_WEBUI_DIR))
 
@@ -16,9 +21,9 @@ if str(_WEBUI_DIR) not in sys.path:
 @pytest.fixture(scope="module")
 def mock_backend() -> Any:
     """Create a deterministic LocalMockBackend for private Dash WebUI testing."""
-    import backend
+    import mock_backend as mock_backend_mod
 
-    return backend.LocalMockBackend(num_users=12, seed=42)
+    return mock_backend_mod.LocalMockBackend(num_users=12, seed=42)
 
 
 @pytest.fixture()
@@ -30,14 +35,46 @@ def dash_flask_client(mock_backend: Any) -> Any:
     return dash_instance.server.test_client()
 
 
+def test_databricks_app_imports_cleanly_in_isolation_without_src_python() -> None:
+    """Verify the deployed app directory has zero runtime dependency on repo-root `src.python.*` (DB-3)."""
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"repo_root = Path({str(_REPO_ROOT)!r}).resolve()\n"
+        f"webui_dir = str(Path({str(_WEBUI_DIR)!r}).resolve())\n"
+        "sys.path = [webui_dir] + [\n"
+        "    p for p in sys.path if p and Path(p).resolve() != repo_root\n"
+        "]\n"
+        "class _BlockRepoSrc:\n"
+        "    def find_spec(self, fullname, path=None, target=None):\n"
+        "        if fullname == 'src' or fullname.startswith('src.'):\n"
+        "            raise ModuleNotFoundError(f'Blocked repo import in isolated app runtime: {fullname}')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockRepoSrc())\n"
+        "import auth, backend, models, runtime_clients, app\n"
+        "assert callable(app.create_dash_app)\n"
+        "assert callable(app.create_server)\n"
+        "assert not any(m == 'src' or m.startswith('src.') for m in sys.modules)"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Isolated app import failed: {proc.stderr}"
+
+
 @pytest.mark.parametrize(
-    ("path", "headers", "require_auth_env", "expected_status"),
+    ("path", "headers", "require_auth_env", "app_env", "expected_status"),
     [
-        ("/", {}, "true", 401),
-        ("/healthz", {}, "true", 200),
-        ("/", {"X-Forwarded-Email": "analyst@example.com"}, "true", 200),
-        ("/", {"X-Forwarded-User": "workspace-user"}, "true", 200),
-        ("/", {}, "false", 200),
+        ("/", {}, "true", "dev", 401),
+        ("/healthz", {}, "true", "prod", 200),
+        ("/", {"X-Forwarded-Email": "analyst@example.com"}, "true", "prod", 200),
+        ("/", {"X-Forwarded-User": "workspace-user"}, "true", "prod", 200),
+        ("/", {}, "false", "dev", 200),
+        ("/", {}, "false", "prod", 401),
+        ("/", {}, "false", "staging", 401),
     ],
     ids=[
         "missing_headers_fails_closed_401",
@@ -45,6 +82,8 @@ def dash_flask_client(mock_backend: Any) -> Any:
         "forwarded_email_allows_200",
         "forwarded_user_allows_200",
         "explicit_local_dev_bypass_allows_200",
+        "prod_cannot_disable_auth_401",
+        "staging_cannot_disable_auth_401",
     ],
 )
 def test_workspace_auth_guard_enforces_private_access(
@@ -53,26 +92,31 @@ def test_workspace_auth_guard_enforces_private_access(
     path: str,
     headers: dict[str, str],
     require_auth_env: str,
+    app_env: str,
     expected_status: int,
 ) -> None:
-    """Verify the Dash Flask server fails closed without Databricks proxy headers unless explicitly bypassed."""
+    """Verify the Dash Flask server fails closed without proxy headers and blocks bypasses in staging/prod."""
     monkeypatch.setenv("REQUIRE_DATABRICKS_USER_AUTH", require_auth_env)
+    monkeypatch.setenv("APP_ENV", app_env)
     response = dash_flask_client.get(path, headers=headers)
     assert response.status_code == expected_status
 
 
-def test_product_image_endpoint_sets_immutable_cache_and_handles_etag_304(
+def test_product_image_endpoint_revalidates_with_etag_304_without_immutable(
     dash_flask_client: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify /api/product-image/<id> returns WebP/SVG with private immutable Cache-Control and ETag 304."""
+    """Verify /api/product-image/<id> returns private must-revalidate Cache-Control (not immutable) and ETag 304."""
     monkeypatch.setenv("REQUIRE_DATABRICKS_USER_AUTH", "true")
+    monkeypatch.setenv("APP_ENV", "prod")
     auth_headers = {"X-Forwarded-Email": "viewer@example.com"}
 
     first_resp = dash_flask_client.get("/api/product-image/PRD-001", headers=auth_headers)
     assert first_resp.status_code == 200
     assert first_resp.mimetype in ("image/webp", "image/svg+xml")
-    assert "private, max-age=86400, immutable" in first_resp.headers.get("Cache-Control", "")
+    cache_control = first_resp.headers.get("Cache-Control", "")
+    assert "private, max-age=3600, must-revalidate" in cache_control
+    assert "immutable" not in cache_control
     etag = first_resp.headers.get("ETag")
     assert etag
 
@@ -83,19 +127,116 @@ def test_product_image_endpoint_sets_immutable_cache_and_handles_etag_304(
     assert cached_resp.status_code == 304
 
 
-def test_local_mock_backend_live_trigger_updates_version_exclusions_and_rank_deltas(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify triggering a live Purchase event excludes the SKU, bumps carousel_version, and emits NEW badge."""
+def test_create_backend_from_env_fails_closed_when_pghost_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify create_backend_from_env raises RuntimeError instead of failing open to LocalMockBackend (DB-8)."""
     import backend
 
+    monkeypatch.delenv("PGHOST", raising=False)
+    monkeypatch.setenv("USE_MOCK_BACKEND", "false")
+    monkeypatch.delenv("LOCAL_MOCK", raising=False)
+
+    with pytest.raises(RuntimeError, match="PGHOST environment variable is required"):
+        backend.create_backend_from_env()
+
+
+@pytest.mark.parametrize(
+    ("raw_query", "expected_pattern"),
+    [
+        ("USR-001", "%USR-001%"),
+        ("100%_off\\test", "%100\\%\\_off\\\\test%"),
+        ("  " + "a" * 150 + "  ", "%" + "a" * 100 + "%"),
+    ],
+    ids=["plain_search", "escapes_like_wildcards", "caps_length_to_100"],
+)
+def test_escape_like_pattern_neutralizes_wildcards_and_caps_length(
+    raw_query: str,
+    expected_pattern: str,
+) -> None:
+    """Verify SQL ILIKE search input escapes `%`, `_`, `\\` and bounds string length (SEC-6)."""
+    import runtime_clients
+
+    assert runtime_clients.escape_like_pattern(raw_query) == expected_pattern
+
+
+def test_lakebase_backend_enforces_tls_identity_and_input_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    """Verify LakebaseBackend uses verify-full conninfo, requires real DB user, and validates trigger inputs."""
+    import backend
+
+    monkeypatch.delenv("PGUSER", raising=False)
+    monkeypatch.delenv("DATABRICKS_CLIENT_ID", raising=False)
+    fake_pool = mocker.MagicMock()
+
+    with pytest.raises(ValueError, match="PGUSER or DATABRICKS_CLIENT_ID"):
+        backend.LakebaseBackend(
+            host="lakebase.example.local",
+            images_volume_path="/Volumes/recommender_prod/gold/product_images",
+            target_events_table_fqn="recommender_prod.bronze.raw_user_events",
+            token_provider=mocker.MagicMock(get_oauth_bearer=lambda: "oauth-token"),
+            pool=fake_pool,
+        )
+
+    lb = backend.LakebaseBackend(
+        host="lakebase.example.local",
+        db_user="sp-app-client-id",
+        images_volume_path="/Volumes/recommender_prod/gold/product_images",
+        target_events_table_fqn="recommender_prod.bronze.raw_user_events",
+        token_provider=mocker.MagicMock(get_oauth_bearer=lambda: "oauth-secret-value"),
+        pool=fake_pool,
+    )
+    conninfo = lb._make_conninfo()
+    assert "sslmode=verify-full" in conninfo
+    assert "application_name=recommender_webui" in conninfo
+    assert "statement_timeout=15000" in conninfo
+    assert "user=sp-app-client-id" in conninfo
+
+    # Disabled by default (SEC-4)
+    monkeypatch.delenv("ENABLE_TEST_EVENT_TRIGGER", raising=False)
+    with pytest.raises(PermissionError, match="disabled"):
+        lb.trigger_dev_test_event("USR-00001", "PRD-001", "PRODUCT_CLICK", "viewer@example.com")
+
+    # Invalid event_type rejected (SEC-5)
     monkeypatch.setenv("ENABLE_TEST_EVENT_TRIGGER", "true")
-    local_be = backend.LocalMockBackend(num_users=8, seed=99)
+    with pytest.raises(ValueError, match="Invalid event_type"):
+        lb.trigger_dev_test_event("USR-00001", "PRD-001", "DROP_TABLE", "viewer@example.com")
+
+    # Unknown user_id rejected (SEC-5)
+    fake_cur = mocker.MagicMock()
+    fake_cur.fetchone.return_value = None
+    fake_conn = mocker.MagicMock()
+    fake_conn.cursor.return_value.__enter__.return_value = fake_cur
+    fake_pool.connection.return_value.__enter__.return_value = fake_conn
+
+    with pytest.raises(ValueError, match="Unknown user_id"):
+        lb.trigger_dev_test_event("USR-99999", "PRD-001", "PRODUCT_CLICK", "viewer@example.com")
+
+
+def test_local_mock_backend_live_trigger_updates_version_exclusions_and_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify live trigger updates carousel, rejects invalid event types, and enforces per-user rate limit."""
+    import mock_backend as mock_backend_mod
+
+    monkeypatch.setenv("ENABLE_TEST_EVENT_TRIGGER", "true")
+    local_be = mock_backend_mod.LocalMockBackend(num_users=8, seed=99)
 
     uid = local_be.fetch_live_active_user_ids(limit=1)[0]
     before_snap = local_be.fetch_user_snapshots([uid])[0]
     assert len(before_snap.carousel) == 10
+    for card in before_snap.carousel:
+        assert card.brand
+        assert card.price_category in PRICE_CATEGORIES
+        assert card.target_gender
+        assert card.target_age_group
+        assert card.unit_price_usd > 0.0
+        assert card.product_description
+
     target_pid = before_snap.carousel[0].product_id
+
+    with pytest.raises(ValueError, match="Invalid event_type"):
+        local_be.trigger_dev_test_event(uid, target_pid, "BOGUS_EVENT", "tester@example.com")
 
     result = local_be.trigger_dev_test_event(
         user_id=uid,
@@ -110,5 +251,14 @@ def test_local_mock_backend_live_trigger_updates_version_exclusions_and_rank_del
     assert len(after_snap.carousel) == 10
     assert target_pid not in {c.product_id for c in after_snap.carousel}
     assert any(c.is_new for c in after_snap.carousel)
-    assert after_snap.recent_events[0].product_id == target_pid
-    assert after_snap.recent_events[0].event_type == "PRODUCT_PURCHASED"
+    latest_event = after_snap.recent_events[0]
+    assert latest_event.product_id == target_pid
+    assert latest_event.event_type == "PRODUCT_PURCHASED"
+    assert latest_event.brand
+    assert latest_event.price_category in PRICE_CATEGORIES
+
+    # Exhaust sliding 60-second rate limit (10 max per user)
+    for _ in range(9):
+        local_be.trigger_dev_test_event(uid, target_pid, "PRODUCT_CLICK", "tester@example.com")
+    with pytest.raises(ValueError, match="Rate limit exceeded"):
+        local_be.trigger_dev_test_event(uid, target_pid, "PRODUCT_CLICK", "tester@example.com")

@@ -7,11 +7,11 @@ from pyspark.sql import SparkSession
 
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog, generate_user_personas
 from src.python.modules.ingestion.zerobus_producer import stream_live_ecommerce_traffic
-from src.python.modules.utils.config import RecommenderProjectConfig
+from src.python.modules.utils.config import RecommenderProjectConfig, resolve_default_catalog
 
 
 @click.command()
-@click.option("--catalog", default="recommender_dev", show_default=True)
+@click.option("--catalog", default=resolve_default_catalog, show_default="RECOMMENDER_CATALOG or recommender_dev")
 @click.option("--events-per-second", default=25, type=int, show_default=True)
 @click.option("--duration-seconds", default=300, type=int, show_default=True)
 @click.option("--mode", type=click.Choice(["zerobus", "delta-direct"]), default="zerobus", show_default=True)

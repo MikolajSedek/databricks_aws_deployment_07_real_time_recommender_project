@@ -1,10 +1,10 @@
 command:
   - "gunicorn"
-  - "app:server"
+  - "app:create_server()"
   - "-w"
-  - "2"
+  - "1"
   - "--threads"
-  - "4"
+  - "8"
   - "-b"
   - "0.0.0.0:8000"
 
@@ -12,20 +12,17 @@ env:
   # Enforce fail-closed Databricks Workspace user authentication via X-Forwarded-Email / X-Forwarded-User headers.
   - name: REQUIRE_DATABRICKS_USER_AUTH
     value: "true"
-  # Enable interactive dev test-event trigger bar (set to "false" in prod for strictly read-only inspection).
+  # Read-only by default across all environments; override explicitly in dev runtime configuration only.
   - name: ENABLE_TEST_EVENT_TRIGGER
-    value: "true"
+    value: "false"
+  # Never fall back to in-memory mock data in Databricks Apps; fail closed if PGHOST is unbound.
   - name: USE_MOCK_BACKEND
     value: "false"
-  - name: PRODUCT_IMAGES_VOLUME_PATH
-    value: "/Volumes/recommender_dev/gold/product_images"
+  # Enforce full TLS certificate and hostname verification for Lakebase Postgres connections.
+  - name: PGSSLMODE
+    value: "verify-full"
   - name: PGDATABASE
     value: "databricks_postgres"
+  # Bound via resources.apps.recommender_webui_app.resources in databricks.yml (zero hardcoded env paths here).
   - name: PGHOST
     valueFrom: "database"
-
-resources:
-  - name: "database"
-    database:
-      branch: "projects/recommender-oltp-dev/branches/production"
-      database: "databricks_postgres"
