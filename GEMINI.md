@@ -125,8 +125,13 @@ This repository consumes governed Gold Kimball Star Schema views produced by **P
    - Tier 1 `Column -> Column` expression builders + Tier 2 `DataFrame -> DataFrame` step functions composed via `.transform()`.
    - Batch column projections via `.withColumns({...})`; never chain multiple `.withColumn()` calls or mutate DataFrames in `for` loops.
    - Explicit `.select()` schema contracts and `StructType` nullability definitions.
-   - **Function Sizing & Composability**: Keep individual functions under 50–70 lines (ideally 15–35 lines) with single logical responsibility. Always prefer function composability (`.transform()`, pipeline composition, pure helper functions) over giant multi-branch functions.
-   - **Avoid Multi-Level Loops**: Never write deep nested multi-level loops; decompose nested processing into atomic helper functions, generators, or comprehensions.
+    - **Function Length, Complexity & Decomposition Budgets (Mechanically Enforced)**:
+      - **Hard Ceilings**: Keep every function **$\le 70$ physical lines** (target **15–35 lines**; methods/properties **5–25 lines**), **$\le 50$ statements** (`PLR0915`), **McCabe cyclomatic complexity $< 10$** (`C901`, `max-complexity = 9`), **$\le 9$ branches** (`PLR0912`), **$\le 6$ returns** (`PLR0911`), **control-flow nesting depth $\le 3$** (`elif`-aware), and **loop nesting depth $\le 2$** (zero 3+ level nested loops). Keep modules cohesive and **$\le 250\text{--}300$ lines**.
+      - **Lean Signatures**: Avoid passing sprawling positional argument lists ($\ge 6$ required args); group cohesive parameters into frozen Pydantic dataclasses / config objects (`@dataclass(frozen=True)`).
+      - **Orchestrator + Named Phase Helpers**: Pipeline/workflow entrypoints must read top-to-bottom like a concise table of contents (20–35 lines), delegating each cohesive phase (DDL bootstrap, schema/data preparation, validation, I/O persistence, telemetry) to single-responsibility helper functions.
+      - **Flatten Nesting & Branching**: Use fail-fast guard clauses and early `return`/`continue`/`raise` statements instead of deeply nested `if/else` pyramids; replace $> 3$-branch `if/elif` chains with declarative dispatch maps (`dict[str, Callable]`) or Spark `F.create_map`/`F.element_at`; extract inner loop bodies into atomic helpers, comprehensions, or generators.
+      - **Pure Core, Thin I/O Shell (No Over-Fragmentation)**: Separate pure domain transformations from I/O, retries, and logging so helpers are independently unit-testable, without creating trivial 1–2 line single-use pass-through wrappers that obscure control flow.
+      - **Automated Pre-Commit & CI Gates**: Enforced via Ruff (`C901`, `PLR0911`, `PLR0912`, `PLR0915` in `pyproject.toml`) and `scripts/check_function_complexity.py` in `.pre-commit-config.yaml`.
    - **Zero Magic Numbers and Strings**: Move all thresholds, weights, window lengths, status codes, rates, timeouts, and literals to function arguments with sensible default values or module-level documented constants accompanied by explanatory comments.
    - **Refactor Complex Logical Operations (Palantir Standards)**: Keep boolean expressions inside .filter() or F.when() to at most 3 expressions inline. Group complex conditions into descriptive, named boolean Column variables (e.g. is_active = (has_registration | has_operator)). Eliminate nested parenthesis soup and redundant sub-conditions.
    - **Limit Chaining of Expressions & Isolate Contexts (Palantir Standards)**: Avoid chaining heterogeneous operations (.select, .filter, .withColumns, .join) in a single multi-line statement. Divide into clear, sequential logical steps (Step 1: select & filter; Step 2: derive with .withColumns(); Step 3: joins; Step 4: final schema contract .select()). Keep chains to at most 3–5 statements per logical concern; extract longer chains into named functions. Never use \\ for line breaks; wrap multiline expressions in parentheses.
@@ -147,6 +152,7 @@ This repository consumes governed Gold Kimball Star Schema views produced by **P
    - When authoring Protobuf schemas (`FileDescriptorSet`), nest all dependent sub-messages and enums inside a **single root `message`**, and represent enum wire fields as `string` constrained via `buf.validate` (`string.in`) so Delta columns land as readable strings rather than integers.
 7. **Apache Spark Structured Streaming & Lakeflow SDP Standards**:
    - Match engine to SLA: use **Enzyme-backed Materialized Views** (`@dp.materialized_view`) for incremental Silver/Gold SQL batch semantics; **Lakeflow Streaming Tables** (`from pyspark import pipelines as dp`, `@dp.table`, `dp.create_auto_cdc_flow`) for managed streaming/CDC pipelines with automatic per-flow checkpoints (never set manual `checkpointLocation` inside SDP, and validate DAGs via `spark-pipelines dry-run` / `databricks bundle validate`); and raw **Structured Streaming** for sub-second operational SLAs or custom stateful logic.
+   - **Declarative Python Imports in Lakeflow SDP & DABs (Never Mutate `sys.path`)**: Configure `root_path: "${workspace.file_path}"` on `resources.pipelines.*` in `databricks.yml` so Lakeflow SDP natively adds the bundle source root to `sys.path` before executing pipeline Python files (enabling clean top-level `from src.python.modules...` imports), and declare third-party packages or built wheels in `environment.dependencies` (never in pipeline `libraries`, which is strictly for pipeline source definitions). For non-SDP jobs, package shared modules into the bundle wheel (`artifacts` + `python_wheel_task`). **Never** add runtime `sys.path` crawlers, `Path(__file__).parents` probes, or custom `pipeline.bundle_files_root` Spark conf workarounds in Python source files.
    - For Real-Time Mode (RTM, ~5ms–500ms operational latency), use `.trigger(realTime="5 minutes")` with `.outputMode("update")`, `spark.databricks.streaming.realTimeMode.enabled=true`, Photon disabled, and fixed-size classic compute—never use unsupported `.trigger(continuous=...)`.
    - For custom stateful streaming, use `transformWithState` (`StatefulProcessor` with RocksDB `RocksDBStateStoreProvider`, `ValueState`/`ListState`/`MapState`, and `ttlDurationMs`/timers) alongside persistent UC Volume `checkpointLocation` and event-time watermarking (`withWatermark()`).
 8. **Databricks Apps Standards**:
@@ -179,8 +185,9 @@ uv run pytest -v
 uv run pytest --cov=src/python/modules --cov-report=term-missing
 
 # Static analysis, formatting, and security checks
-uv run ruff check src/python tests
-uv run black --check --line-length=120 src/python tests
+uv run ruff check src/python src/apps scripts tests
+uv run python scripts/check_function_complexity.py src/python src/apps scripts
+uv run black --check --line-length=120 src/python src/apps scripts tests
 uv run mypy src/python tests
 uv run bandit -c bandit.yaml -r src/python -ll -ii
 uv run interrogate -v --fail-under 95 src/python

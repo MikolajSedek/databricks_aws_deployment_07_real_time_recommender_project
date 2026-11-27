@@ -3,7 +3,7 @@ name: databricks-spark-declarative-pipelines
 description: "Authoritative skill and patterns for authoring, configuring, validating, running, and testing Databricks Lakeflow Spark Declarative Pipelines (SDP/LDP) on serverless compute and Spark Connect. Covers pyspark.pipelines (@dp.table, @dp.materialized_view, @dp.temporary_view), Spark Connect DataflowGraph execution, Enzyme incremental Materialized Views, automatic flow checkpointing, spark-pipelines CLI (init, dry-run, run), Auto Loader ingestion from Volumes, AUTO CDC (SCD Type 1/2), expectations, and Liquid Clustering."
 compatibility: "Databricks Runtime (DBR >= 16.0), Apache Spark 4.1+ (pyspark.pipelines), Lakeflow Declarative Pipelines, Delta Lake, Unity Catalog"
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
   category: Data Engineering
 tags:
   - databricks
@@ -53,6 +53,13 @@ This skill provides authoritative patterns, architectural internals, and product
      - Python: `@dp.expect_or_drop("valid_key", "key IS NOT NULL")`, `@dp.expect_or_fail("non_negative_price", "price >= 0")`
 7. **Always Validate the Dataflow Graph with `dry-run` Before Running**:
    - Use `spark-pipelines dry-run` (or `databricks bundle validate`) in CI/CD to resolve the full `DataflowGraph` over Spark Connect gRPC—catching SQL/schema resolution errors, cyclic dependencies, and `[RUN_EMPTY_PIPELINE]` without reading or writing data.
+8. **Declarative Module Imports via `root_path` & `environment.dependencies` (Never Mutate `sys.path`)**:
+   - Configure `root_path: "${workspace.file_path}"` (or the relevant bundle source root) on `resources.pipelines.<name>` in `databricks.yml` so Lakeflow SDP natively appends that directory to `sys.path` before executing pipeline Python files.
+   - Declare third-party Python packages or wheels under `environment.dependencies` (never in `libraries`, which is strictly for pipeline source definitions).
+   - **Never** add runtime `sys.path` crawlers, `Path(__file__).parents` probes, custom `pipeline.bundle_files_root` Spark conf workarounds, or `# noqa: E402` deferred imports inside pipeline `.py` files.
+9. **Keep Dataset Definitions Thin, Composable & Low-Complexity**:
+   - Keep `@dp.table` / `@dp.materialized_view` / `@dp.temporary_view` functions concise (**≤ 35–50 lines**, hard max **≤ 70 lines**, **McCabe CC < 10**, **nesting depth ≤ 3**, **loop depth ≤ 2**; enforced by `ruff check` + `scripts/check_function_complexity.py`).
+   - Delegate multi-step cleansing, joins, feature derivations, and schema contracts to pure, unit-testable functions in `src/python/modules/` composed via `.transform()`.
 
 ---
 
@@ -197,12 +204,40 @@ spark-pipelines dry-run --spec pipeline.yml
 spark-pipelines run --spec pipeline.yml --remote "sc://localhost:15002"
 ```
 
-### Databricks Asset Bundles (Serverless Lakeflow Deployment):
+### Databricks Asset Bundles (Lakeflow Deployment & Python Module Imports):
 ```bash
 databricks bundle validate --target dev
 databricks bundle deploy --target dev
 databricks bundle run recommender_lakeflow_pipeline --target dev
 ```
+
+Configure `root_path` on the pipeline resource (Databricks CLI `>= 0.253.0`) so Lakeflow automatically puts the bundle source root on `sys.path`, allowing standard top-level imports (e.g., `from src.python.modules...`) without mutating `sys.path` inside Python files. Declare third-party packages or built wheels under `environment.dependencies` (Databricks CLI `>= 0.258.0`; `>= 0.294.0` when setting `environment_version`):
+
+```yaml
+resources:
+  pipelines:
+    recommender_silver_events_sdp:
+      name: "[${bundle.target}] Real-Time Recommender Silver Events SDP"
+      catalog: "${var.catalog}"
+      schema: "silver"
+      # Automatically appended to sys.path before executing pipeline Python sources
+      root_path: "${workspace.file_path}"
+      libraries:
+        - file:
+            path: "./src/python/pipelines/lakeflow_silver_events_sdp.py"
+      # Optional: declare third-party PyPI packages or built wheels (never put wheels in `libraries`)
+      # environment:
+      #   dependencies:
+      #     - "loguru>=0.7.2,<1.0.0"
+      #     - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
+      configuration:
+        pipeline.catalog: "${var.catalog}"
+```
+
+**Important rules for pipeline imports and dependencies:**
+- **Local repo modules (`src.*`)**: Set `root_path: "${workspace.file_path}"` (absolute `/Workspace/...` path without trailing slash, or relative path from the YAML file). Do **not** inspect `__file__`, `Path.cwd()`, `sys.path`, or custom `pipeline.bundle_files_root` Spark conf keys in Python.
+- **`libraries` vs. `environment.dependencies`**: Pipeline `libraries` only lists pipeline source definitions (`file`, `notebook`, or `glob`; `glob` cannot be mixed with `file`/`notebook`). External packages and `.whl` artifacts belong in `environment.dependencies` (pipelines do not support `%pip install` in `.py` files or `dbutils.library.restartPython()`).
+- **Non-SDP job scripts (`python_wheel_task`)**: Package shared modules via `artifacts` (`uv build --wheel`) and attach `libraries: [{whl: "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"}]` on the job task so entrypoints use standard top-level imports.
 
 Access multi-environment parameters injected via `databricks.yml` `configuration`:
 ```python

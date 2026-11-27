@@ -1,11 +1,18 @@
-"""Unit tests for the 45-minute TTL Lakebase OAuth bearer token refresh provider."""
+"""Unit tests for the 45-minute TTL Lakebase OAuth bearer token refresh provider and host/endpoint resolution."""
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import pytest
 from pytest_mock import MockerFixture
 
-from src.python.modules.utils.lakebase_auth import LakebaseTokenProvider, _default_databricks_bearer_fetcher
+from src.python.modules.utils.lakebase_auth import (
+    LakebaseTokenProvider,
+    _default_databricks_bearer_fetcher,
+    resolve_lakebase_endpoint_ref,
+    resolve_lakebase_host,
+)
 
 
 @pytest.fixture()
@@ -97,3 +104,146 @@ def test_default_databricks_bearer_fetcher_raises_when_unavailable(
 
     with pytest.raises(RuntimeError, match="Unable to obtain Databricks OAuth bearer token"):
         _default_databricks_bearer_fetcher()
+
+
+@pytest.mark.parametrize(
+    ("arg_host", "env_host", "sdk_host", "expected"),
+    [
+        ("explicit.db.local", "env.db.local", "sdk.db.local", "explicit.db.local"),
+        (None, "env.db.local", "sdk.db.local", "env.db.local"),
+        ("", None, "sdk.db.local", "sdk.db.local"),
+        (None, None, None, ""),
+    ],
+    ids=["explicit_arg", "pghost_env", "workspace_sdk_autodiscovery", "unavailable_returns_empty"],
+)
+def test_resolve_lakebase_host_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    arg_host: str | None,
+    env_host: str | None,
+    sdk_host: str | None,
+    expected: str,
+) -> None:
+    """Verify Lakebase host resolution order: explicit arg -> PGHOST -> WorkspaceClient postgres API."""
+    monkeypatch.delenv("PGHOST", raising=False)
+    if env_host is not None:
+        monkeypatch.setenv("PGHOST", env_host)
+
+    fake_ws = mocker.MagicMock()
+    if sdk_host is not None:
+        fake_ws.postgres.list_endpoints.return_value = [
+            SimpleNamespace(status=SimpleNamespace(hosts=SimpleNamespace(host=sdk_host)))
+        ]
+    else:
+        fake_ws.postgres.list_endpoints.side_effect = RuntimeError("no workspace auth")
+    mocker.patch("databricks.sdk.WorkspaceClient", return_value=fake_ws)
+
+    assert resolve_lakebase_host(lakebase_host=arg_host, project_id="recommender-oltp-dev") == expected
+
+
+@pytest.mark.parametrize(
+    ("arg_ref", "env_ref", "project_id", "branch_id", "endpoint_id", "sdk_ep", "expected"),
+    [
+        ("proj.branch.ep1", None, None, None, None, None, "proj.branch.ep1"),
+        (
+            "projects/recommender-oltp-dev/branches/production/endpoints/primary",
+            None,
+            None,
+            None,
+            None,
+            None,
+            "recommender-oltp-dev.production.primary",
+        ),
+        (None, "env-proj.env-branch.env-ep", None, None, None, None, "env-proj.env-branch.env-ep"),
+        (
+            None,
+            None,
+            "recommender-oltp-dev",
+            "production",
+            "primary",
+            None,
+            "recommender-oltp-dev.production.primary",
+        ),
+        (
+            None,
+            None,
+            "recommender-oltp-dev",
+            "production",
+            None,
+            SimpleNamespace(name="projects/recommender-oltp-dev/branches/production/endpoints/ep-auto"),
+            "recommender-oltp-dev.production.ep-auto",
+        ),
+        (
+            None,
+            None,
+            "recommender-oltp-dev",
+            "production",
+            None,
+            SimpleNamespace(name="", uid="ep-uid-123"),
+            "recommender-oltp-dev.production.ep-uid-123",
+        ),
+        (
+            None,
+            None,
+            "recommender-oltp-dev",
+            "production",
+            None,
+            None,
+            "recommender-oltp-dev.production.primary",
+        ),
+    ],
+    ids=[
+        "explicit_dotted_ref",
+        "explicit_resource_path",
+        "env_lakebase_endpoint_ref",
+        "composed_project_branch_endpoint",
+        "sdk_autodiscovery_by_name",
+        "sdk_autodiscovery_by_uid",
+        "project_default_endpoint_fallback",
+    ],
+)
+def test_resolve_lakebase_endpoint_ref_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    arg_ref: str | None,
+    env_ref: str | None,
+    project_id: str | None,
+    branch_id: str | None,
+    endpoint_id: str | None,
+    sdk_ep: SimpleNamespace | None,
+    expected: str,
+) -> None:
+    """Verify native Lakebase sink endpoint ref resolves from arg, env, composed parts, or SDK."""
+    for env_key in ("LAKEBASE_ENDPOINT_REF", "LAKEBASE_PROJECT_ID", "LAKEBASE_BRANCH_ID", "LAKEBASE_ENDPOINT_ID"):
+        monkeypatch.delenv(env_key, raising=False)
+    if env_ref is not None:
+        monkeypatch.setenv("LAKEBASE_ENDPOINT_REF", env_ref)
+
+    fake_ws = mocker.MagicMock()
+    if sdk_ep is not None:
+        fake_ws.postgres.list_endpoints.return_value = [sdk_ep]
+    else:
+        fake_ws.postgres.list_endpoints.side_effect = RuntimeError("no workspace auth")
+    mocker.patch("databricks.sdk.WorkspaceClient", return_value=fake_ws)
+
+    resolved = resolve_lakebase_endpoint_ref(
+        endpoint_ref=arg_ref,
+        project_id=project_id,
+        branch_id=branch_id,
+        endpoint_id=endpoint_id,
+    )
+    assert resolved == expected
+
+
+@pytest.mark.parametrize(
+    "bad_ref",
+    [
+        "only-two.segments",
+        "projects/only/four/parts",
+    ],
+    ids=["two_dotted_segments", "malformed_resource_path"],
+)
+def test_resolve_lakebase_endpoint_ref_rejects_invalid_format(bad_ref: str) -> None:
+    """Verify malformed endpoint references raise ValueError instead of passing invalid Spark options."""
+    with pytest.raises(ValueError, match="Invalid Lakebase endpoint"):
+        resolve_lakebase_endpoint_ref(endpoint_ref=bad_ref)

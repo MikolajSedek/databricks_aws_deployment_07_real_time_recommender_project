@@ -3,12 +3,13 @@ repos:
     rev: v5.0.0
     hooks:
       - id: trailing-whitespace
-        files: ^(src|tests)/
+        files: ^(src|tests|scripts)/
       - id: end-of-file-fixer
-        files: ^(src|tests)/
+        files: ^(src|tests|scripts)/
       - id: check-yaml
         files: ^(databricks\.yml|\.pre-commit-config\.yaml|\.yamllint\.yml|apm\.yml|bandit\.yaml)$
       - id: check-toml
+        files: ^pyproject\.toml$
       - id: check-merge-conflict
       - id: detect-aws-credentials
         args: ["--allow-missing-credentials"]
@@ -23,15 +24,22 @@ repos:
         exclude: ^(\.venv/|uv\.lock|apm\.lock\.yaml|\.secrets\.baseline)
 
       - id: ruff-check
-        name: ruff check
-        entry: uv run ruff check --fix src/python tests
+        name: ruff check (style + complexity)
+        entry: uv run ruff check --fix src/python src/apps scripts tests
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: function-complexity
+        name: function length, complexity & nesting guard
+        entry: uv run python scripts/check_function_complexity.py src/python src/apps scripts
         language: system
         types: [python]
         pass_filenames: false
 
       - id: black
         name: black
-        entry: uv run black --line-length=120 src/python tests
+        entry: uv run black --line-length=120 src/python src/apps scripts tests
         language: system
         types: [python]
         pass_filenames: false

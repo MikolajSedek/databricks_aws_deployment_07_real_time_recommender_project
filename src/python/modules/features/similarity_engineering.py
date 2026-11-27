@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from loguru import logger
 from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql import functions as F
 
@@ -46,6 +47,32 @@ DEFAULT_STAGE1_VISUAL_WEIGHT: float = 0.10
 
 # Demographic and style cluster weights
 DEFAULT_SAME_AGE_STYLE_WEIGHT: float = 0.5
+
+_BESTSELLER_PRODUCT_COLUMNS: tuple[str, ...] = (
+    "product_id",
+    "product_name",
+    "brand",
+    "product_description",
+    "category",
+    "subcategory",
+    "target_gender",
+    "target_age_group",
+    "style_cluster",
+    "unit_price_usd",
+    "price_category",
+    "image_volume_path",
+)
+_BESTSELLER_OUTPUT_COLUMNS: tuple[str, ...] = (
+    *_BESTSELLER_PRODUCT_COLUMNS,
+    "total_decayed_points",
+    "distinct_users",
+    "total_purchases",
+    "conversion_velocity_7d_30d",
+    "bestseller_score",
+    "subcategory_rank",
+    "category_rank",
+    "global_gender_age_rank",
+)
 
 
 def compute_event_points_expr(event_type_col: Column) -> Column:
@@ -103,6 +130,12 @@ def score_events_with_points_and_decay(
 ) -> DataFrame:
     """Tier-2 DataFrame transform: attach base event_points, age_days, decay_weight, and decayed_points."""
     ref_utc = reference_time.astimezone(UTC) if reference_time.tzinfo else reference_time.replace(tzinfo=UTC)
+    logger.debug(
+        "Building decayed event scoring plan (reference_time={}, decay_lambda={:.4f}, min_weight={:.3f}).",
+        ref_utc.isoformat(),
+        decay_lambda,
+        min_weight,
+    )
     ref_ts_col = F.lit(ref_utc).cast("timestamp")
 
     return (
@@ -123,63 +156,31 @@ def score_events_with_points_and_decay(
                 ),
             }
         )
-        .withColumns(
-            {
-                "decayed_points": F.col("event_points") * F.col("decay_weight"),
-            }
-        )
+        .withColumns({"decayed_points": F.col("event_points") * F.col("decay_weight")})
     )
 
 
-def build_category_subcategory_bestsellers(
-    scored_events_df: DataFrame,
-    products_df: DataFrame,
-    bayesian_smoothing_m: float = DEFAULT_BAYESIAN_SMOOTHING_M,
-    recent_window_days: float = DEFAULT_BESTSELLER_7D_WINDOW_DAYS,
-) -> DataFrame:
-    """Build Bayesian-smoothed time-decayed bestsellers ranked at subcategory, category, and global cohort levels."""
+def _aggregate_product_bestseller_stats(scored_events_df: DataFrame, recent_window_days: float) -> DataFrame:
+    """Aggregate per-product decayed interaction points, 7-day velocity, distinct users, and purchases."""
+    points_7d_expr = F.when(F.col("age_days") <= F.lit(recent_window_days), F.col("decayed_points")).otherwise(
+        F.lit(0.0)
+    )
+    is_purchase_expr = F.when(F.col("event_type") == F.lit("PRODUCT_PURCHASED"), F.lit(1)).otherwise(F.lit(0))
     user_prod_agg = scored_events_df.groupBy("user_id", "product_id").agg(
         F.sum("decayed_points").alias("user_product_decayed_points"),
-        F.sum(
-            F.when(F.col("age_days") <= F.lit(recent_window_days), F.col("decayed_points")).otherwise(F.lit(0.0))
-        ).alias("points_7d"),
-        F.sum(F.when(F.col("event_type") == F.lit("PRODUCT_PURCHASED"), F.lit(1)).otherwise(F.lit(0))).alias(
-            "purchases_cnt"
-        ),
+        F.sum(points_7d_expr).alias("points_7d"),
+        F.sum(is_purchase_expr).alias("purchases_cnt"),
     )
-
-    product_stats = user_prod_agg.groupBy("product_id").agg(
+    return user_prod_agg.groupBy("product_id").agg(
         F.sum("user_product_decayed_points").alias("total_decayed_points"),
         F.countDistinct("user_id").cast("double").alias("distinct_users"),
         F.sum("points_7d").alias("total_decayed_points_7d"),
         F.sum("purchases_cnt").alias("total_purchases"),
     )
 
-    normalized_products = products_df.transform(_ensure_product_merchandising_cols)
-    joined = normalized_products.select(
-        "product_id",
-        "product_name",
-        "brand",
-        "product_description",
-        "category",
-        "subcategory",
-        "target_gender",
-        "target_age_group",
-        "style_cluster",
-        "unit_price_usd",
-        "price_category",
-        "image_volume_path",
-    ).join(product_stats, on="product_id", how="left")
 
-    filled = joined.withColumns(
-        {
-            "total_decayed_points": F.coalesce(F.col("total_decayed_points"), F.lit(0.0)),
-            "distinct_users": F.coalesce(F.col("distinct_users"), F.lit(0.0)),
-            "total_decayed_points_7d": F.coalesce(F.col("total_decayed_points_7d"), F.lit(0.0)),
-            "total_purchases": F.coalesce(F.col("total_purchases"), F.lit(0)),
-        }
-    )
-
+def _score_and_rank_bestsellers(filled_df: DataFrame, bayesian_smoothing_m: float) -> DataFrame:
+    """Apply Bayesian subcategory smoothing and rank bestsellers across subcategory, category, and cohort."""
     subcat_avg_win = Window.partitionBy("subcategory")
     subcat_rank_win = Window.partitionBy("subcategory").orderBy(
         F.col("bestseller_score").desc(), F.col("product_id").asc()
@@ -188,18 +189,13 @@ def build_category_subcategory_bestsellers(
     global_cohort_win = Window.partitionBy("target_gender", "target_age_group").orderBy(
         F.col("bestseller_score").desc(), F.col("product_id").asc()
     )
-
-    smoothed = filled.withColumns(
+    avg_points_per_user = F.when(
+        F.col("distinct_users") > F.lit(0.0),
+        F.col("total_decayed_points") / F.col("distinct_users"),
+    )
+    smoothed = filled_df.withColumns(
         {
-            "subcat_mean_user_points": F.coalesce(
-                F.avg(
-                    F.when(
-                        F.col("distinct_users") > F.lit(0.0),
-                        F.col("total_decayed_points") / F.col("distinct_users"),
-                    )
-                ).over(subcat_avg_win),
-                F.lit(1.0),
-            ),
+            "subcat_mean_user_points": F.coalesce(F.avg(avg_points_per_user).over(subcat_avg_win), F.lit(1.0)),
             "conversion_velocity_7d_30d": F.col("total_decayed_points_7d")
             / (F.col("total_decayed_points") + F.lit(1.0)),
         }
@@ -212,104 +208,102 @@ def build_category_subcategory_bestsellers(
             * F.log1p(F.col("total_decayed_points")),
         }
     )
-
     return smoothed.withColumns(
         {
             "subcategory_rank": F.row_number().over(subcat_rank_win),
             "category_rank": F.row_number().over(cat_rank_win),
             "global_gender_age_rank": F.row_number().over(global_cohort_win),
         }
-    ).select(
-        "product_id",
-        "product_name",
-        "brand",
-        "product_description",
-        "category",
-        "subcategory",
-        "target_gender",
-        "target_age_group",
-        "style_cluster",
-        "unit_price_usd",
-        "price_category",
-        "image_volume_path",
-        "total_decayed_points",
-        "distinct_users",
-        "total_purchases",
-        "conversion_velocity_7d_30d",
-        "bestseller_score",
-        "subcategory_rank",
-        "category_rank",
-        "global_gender_age_rank",
     )
 
 
-def build_subcategory_and_category_similarities(
+def build_category_subcategory_bestsellers(
     scored_events_df: DataFrame,
     products_df: DataFrame,
-    cooccurrence_weight: float = DEFAULT_SUBCAT_COOCCURRENCE_WEIGHT,
-    transition_weight: float = DEFAULT_SUBCAT_TRANSITION_WEIGHT,
-    incompatible_demographic_multiplier: float = DEFAULT_INCOMPATIBLE_DEMO_MULTIPLIER,
-) -> tuple[DataFrame, DataFrame]:
-    """Build `subcategory_to_subcategory_similarity` and demographic-guarded `category_to_category_similarity`."""
-    prod_meta = products_df.select(
-        "product_id",
-        "category",
-        "subcategory",
-        "target_gender",
-        "target_age_group",
+    bayesian_smoothing_m: float = DEFAULT_BAYESIAN_SMOOTHING_M,
+    recent_window_days: float = DEFAULT_BESTSELLER_7D_WINDOW_DAYS,
+) -> DataFrame:
+    """Build Bayesian-smoothed time-decayed bestsellers ranked at subcategory, category, and global cohort levels."""
+    logger.debug(
+        "Building bestseller ranking plan (bayesian_smoothing_m={}, recent_window_days={}).",
+        bayesian_smoothing_m,
+        recent_window_days,
     )
-    enriched = scored_events_df.select("user_id", "product_id", "event_timestamp", "decayed_points").join(
-        prod_meta, on="product_id", how="inner"
+    product_stats = _aggregate_product_bestseller_stats(scored_events_df, recent_window_days=recent_window_days)
+    normalized_products = products_df.transform(_ensure_product_merchandising_cols)
+    joined = normalized_products.select(*_BESTSELLER_PRODUCT_COLUMNS).join(product_stats, on="product_id", how="left")
+    filled = joined.withColumns(
+        {
+            "total_decayed_points": F.coalesce(F.col("total_decayed_points"), F.lit(0.0)),
+            "distinct_users": F.coalesce(F.col("distinct_users"), F.lit(0.0)),
+            "total_decayed_points_7d": F.coalesce(F.col("total_decayed_points_7d"), F.lit(0.0)),
+            "total_purchases": F.coalesce(F.col("total_purchases"), F.lit(0)),
+        }
     )
+    ranked = _score_and_rank_bestsellers(filled, bayesian_smoothing_m=bayesian_smoothing_m)
+    return ranked.select(*_BESTSELLER_OUTPUT_COLUMNS)
 
-    user_subcat = enriched.groupBy("user_id", "subcategory").agg(
-        F.log1p(F.sum("decayed_points")).alias("subcat_affinity"),
+
+def _compute_taxonomy_cooccurrence_pairs(
+    enriched_df: DataFrame,
+    group_col: str,
+) -> tuple[DataFrame, DataFrame]:
+    """Compute pairwise user co-occurrence dot products, forward transitions, and L2 norms for a taxonomy level."""
+    anchor_col = f"anchor_{group_col}"
+    candidate_col = f"candidate_{group_col}"
+
+    user_group = enriched_df.groupBy("user_id", group_col).agg(
+        F.log1p(F.sum("decayed_points")).alias("affinity"),
         F.min("event_timestamp").alias("first_ts"),
     )
-    subcat_norms = user_subcat.groupBy("subcategory").agg(
-        F.sqrt(F.sum(F.col("subcat_affinity") * F.col("subcat_affinity"))).alias("l2_norm"),
+    group_norms = user_group.groupBy(group_col).agg(
+        F.sqrt(F.sum(F.col("affinity") * F.col("affinity"))).alias("l2_norm"),
         F.countDistinct("user_id").cast("double").alias("user_count"),
     )
-
-    sub_join_cond = (F.col("a.user_id") == F.col("b.user_id")) & (F.col("a.subcategory") != F.col("b.subcategory"))
-    sub_pairs = (
-        user_subcat.alias("a")
-        .join(user_subcat.alias("b"), sub_join_cond, how="inner")
-        .groupBy(
-            F.col("a.subcategory").alias("anchor_subcategory"),
-            F.col("b.subcategory").alias("candidate_subcategory"),
-        )
+    join_cond = (F.col("a.user_id") == F.col("b.user_id")) & (F.col(f"a.{group_col}") != F.col(f"b.{group_col}"))
+    pairs_df = (
+        user_group.alias("a")
+        .join(user_group.alias("b"), join_cond, how="inner")
+        .groupBy(F.col(f"a.{group_col}").alias(anchor_col), F.col(f"b.{group_col}").alias(candidate_col))
         .agg(
-            F.sum(F.col("a.subcat_affinity") * F.col("b.subcat_affinity")).alias("dot_product"),
+            F.sum(F.col("a.affinity") * F.col("b.affinity")).alias("dot_product"),
             F.countDistinct(F.col("a.user_id")).cast("double").alias("co_users"),
             F.sum(F.when(F.col("b.first_ts") >= F.col("a.first_ts"), F.lit(1.0)).otherwise(F.lit(0.0))).alias(
                 "forward_users"
             ),
         )
     )
-
-    sub_win = Window.partitionBy("anchor_subcategory").orderBy(
-        F.col("similarity_score").desc(), F.col("candidate_subcategory").asc()
-    )
-    # Palantir style guide: Isolate joins from derivations and projections
-    joined_subcat_pairs = sub_pairs.join(
-        subcat_norms.select(
-            F.col("subcategory").alias("anchor_subcategory"),
+    joined_pairs = pairs_df.join(
+        group_norms.select(
+            F.col(group_col).alias(anchor_col),
             F.col("l2_norm").alias("anchor_norm"),
             F.col("user_count").alias("anchor_users"),
         ),
-        on="anchor_subcategory",
+        on=anchor_col,
         how="inner",
     ).join(
-        subcat_norms.select(
-            F.col("subcategory").alias("candidate_subcategory"),
+        group_norms.select(
+            F.col(group_col).alias(candidate_col),
             F.col("l2_norm").alias("candidate_norm"),
         ),
-        on="candidate_subcategory",
+        on=candidate_col,
         how="inner",
     )
+    return joined_pairs, group_norms
 
-    scored_subcat_df = joined_subcat_pairs.withColumns(
+
+def _build_subcategory_similarity(
+    enriched_df: DataFrame,
+    *,
+    cooccurrence_weight: float,
+    transition_weight: float,
+) -> DataFrame:
+    """Compute ranked subcategory-to-subcategory cosine and sequential transition similarity."""
+    joined_pairs, _ = _compute_taxonomy_cooccurrence_pairs(enriched_df, group_col="subcategory")
+    sub_win = Window.partitionBy("anchor_subcategory").orderBy(
+        F.col("similarity_score").desc(), F.col("candidate_subcategory").asc()
+    )
+    scored_df = joined_pairs.withColumns(
         {
             "cosine_similarity": F.col("dot_product")
             / F.greatest(F.lit(1e-9), F.col("anchor_norm") * F.col("candidate_norm")),
@@ -321,10 +315,7 @@ def build_subcategory_and_category_similarities(
             + F.lit(transition_weight) * F.col("transition_prob"),
         }
     )
-
-    ranked_subcat_df = scored_subcat_df.withColumns({"rank_order": F.row_number().over(sub_win)})
-
-    subcat_sim_df = ranked_subcat_df.select(
+    return scored_df.withColumns({"rank_order": F.row_number().over(sub_win)}).select(
         "anchor_subcategory",
         "candidate_subcategory",
         "cosine_similarity",
@@ -334,79 +325,9 @@ def build_subcategory_and_category_similarities(
         "rank_order",
     )
 
-    cat_demographics = prod_meta.groupBy("category").agg(
-        F.collect_set("target_gender").alias("genders"),
-        F.collect_set("target_age_group").alias("age_groups"),
-    )
-    user_cat = enriched.groupBy("user_id", "category").agg(
-        F.log1p(F.sum("decayed_points")).alias("cat_affinity"),
-        F.min("event_timestamp").alias("first_ts"),
-    )
-    cat_norms = user_cat.groupBy("category").agg(
-        F.sqrt(F.sum(F.col("cat_affinity") * F.col("cat_affinity"))).alias("l2_norm"),
-        F.countDistinct("user_id").cast("double").alias("user_count"),
-    )
 
-    cat_join_cond = (F.col("a.user_id") == F.col("b.user_id")) & (F.col("a.category") != F.col("b.category"))
-    cat_pairs = (
-        user_cat.alias("a")
-        .join(user_cat.alias("b"), cat_join_cond, how="inner")
-        .groupBy(
-            F.col("a.category").alias("anchor_category"),
-            F.col("b.category").alias("candidate_category"),
-        )
-        .agg(
-            F.sum(F.col("a.cat_affinity") * F.col("b.cat_affinity")).alias("dot_product"),
-            F.countDistinct(F.col("a.user_id")).cast("double").alias("co_users"),
-            F.sum(F.when(F.col("b.first_ts") >= F.col("a.first_ts"), F.lit(1.0)).otherwise(F.lit(0.0))).alias(
-                "forward_users"
-            ),
-        )
-    )
-
-    cat_win = Window.partitionBy("anchor_category").orderBy(
-        F.col("similarity_score").desc(), F.col("candidate_category").asc()
-    )
-    # Palantir style guide: Step 1 - Enrich category pairs with norms and demographics
-    joined_cat_pairs = (
-        cat_pairs.join(
-            cat_norms.select(
-                F.col("category").alias("anchor_category"),
-                F.col("l2_norm").alias("anchor_norm"),
-                F.col("user_count").alias("anchor_users"),
-            ),
-            on="anchor_category",
-            how="inner",
-        )
-        .join(
-            cat_norms.select(
-                F.col("category").alias("candidate_category"),
-                F.col("l2_norm").alias("candidate_norm"),
-            ),
-            on="candidate_category",
-            how="inner",
-        )
-        .join(
-            cat_demographics.select(
-                F.col("category").alias("anchor_category"),
-                F.col("genders").alias("anchor_genders"),
-                F.col("age_groups").alias("anchor_ages"),
-            ),
-            on="anchor_category",
-            how="inner",
-        )
-        .join(
-            cat_demographics.select(
-                F.col("category").alias("candidate_category"),
-                F.col("genders").alias("candidate_genders"),
-                F.col("age_groups").alias("candidate_ages"),
-            ),
-            on="candidate_category",
-            how="inner",
-        )
-    )
-
-    # Palantir style guide: Refactor complex logical operations into named Column variables
+def _demographic_compatibility_expr() -> Column:
+    """Return boolean Column checking whether anchor and candidate categories share compatible gender and age."""
     has_shared_gender = F.size(F.array_intersect(F.col("anchor_genders"), F.col("candidate_genders"))) > F.lit(0)
     has_unisex_gender = F.array_contains(F.col("anchor_genders"), F.lit("UNISEX")) | F.array_contains(
         F.col("candidate_genders"), F.lit("UNISEX")
@@ -417,15 +338,49 @@ def build_subcategory_and_category_similarities(
     has_all_adult_age = F.array_contains(F.col("anchor_ages"), F.lit("ALL_ADULT")) | F.array_contains(
         F.col("candidate_ages"), F.lit("ALL_ADULT")
     )
-    is_age_compatible = has_shared_age | has_all_adult_age
+    return is_gender_compatible & (has_shared_age | has_all_adult_age)
 
-    demographic_compatible = is_gender_compatible & is_age_compatible
 
-    # Palantir style guide: Step 2 - Derive scores and compatibility multiplier
+def _join_category_demographics(joined_cat_pairs: DataFrame, prod_meta: DataFrame) -> DataFrame:
+    """Attach anchor and candidate demographic gender/age sets onto category co-occurrence pairs."""
+    cat_demographics = prod_meta.groupBy("category").agg(
+        F.collect_set("target_gender").alias("genders"),
+        F.collect_set("target_age_group").alias("age_groups"),
+    )
+    anchor_demo = cat_demographics.select(
+        F.col("category").alias("anchor_category"),
+        F.col("genders").alias("anchor_genders"),
+        F.col("age_groups").alias("anchor_ages"),
+    )
+    candidate_demo = cat_demographics.select(
+        F.col("category").alias("candidate_category"),
+        F.col("genders").alias("candidate_genders"),
+        F.col("age_groups").alias("candidate_ages"),
+    )
+    return joined_cat_pairs.join(anchor_demo, on="anchor_category", how="inner").join(
+        candidate_demo, on="candidate_category", how="inner"
+    )
+
+
+def _build_category_similarity(
+    enriched_df: DataFrame,
+    prod_meta: DataFrame,
+    *,
+    cooccurrence_weight: float,
+    transition_weight: float,
+    incompatible_demographic_multiplier: float,
+) -> DataFrame:
+    """Compute demographic-guarded ranked category-to-category similarity."""
+    joined_cat_pairs, _ = _compute_taxonomy_cooccurrence_pairs(enriched_df, group_col="category")
+    pairs_with_demo = _join_category_demographics(joined_cat_pairs, prod_meta)
+
+    cat_win = Window.partitionBy("anchor_category").orderBy(
+        F.col("similarity_score").desc(), F.col("candidate_category").asc()
+    )
     scored_cat_df = (
-        joined_cat_pairs.withColumns(
+        pairs_with_demo.withColumns(
             {
-                "demographic_compatible": demographic_compatible,
+                "demographic_compatible": _demographic_compatibility_expr(),
                 "cosine_similarity": F.col("dot_product")
                 / F.greatest(F.lit(1e-9), F.col("anchor_norm") * F.col("candidate_norm")),
                 "transition_prob": F.col("forward_users") / F.greatest(F.lit(1.0), F.col("anchor_users")),
@@ -448,10 +403,7 @@ def build_subcategory_and_category_similarities(
             }
         )
     )
-
-    # Palantir style guide: Step 3 - Ranking and final schema contract
-    ranked_cat_df = scored_cat_df.withColumns({"rank_order": F.row_number().over(cat_win)})
-    cat_sim_df = ranked_cat_df.select(
+    return scored_cat_df.withColumns({"rank_order": F.row_number().over(cat_win)}).select(
         "anchor_category",
         "candidate_category",
         "cosine_similarity",
@@ -462,6 +414,35 @@ def build_subcategory_and_category_similarities(
         "rank_order",
     )
 
+
+def build_subcategory_and_category_similarities(
+    scored_events_df: DataFrame,
+    products_df: DataFrame,
+    cooccurrence_weight: float = DEFAULT_SUBCAT_COOCCURRENCE_WEIGHT,
+    transition_weight: float = DEFAULT_SUBCAT_TRANSITION_WEIGHT,
+    incompatible_demographic_multiplier: float = DEFAULT_INCOMPATIBLE_DEMO_MULTIPLIER,
+) -> tuple[DataFrame, DataFrame]:
+    """Build `subcategory_to_subcategory_similarity` and demographic-guarded `category_to_category_similarity`."""
+    logger.debug(
+        "Building subcategory & category similarity plans (cooc_w={:.2f}, trans_w={:.2f}, demo_mult={:.2f}).",
+        cooccurrence_weight,
+        transition_weight,
+        incompatible_demographic_multiplier,
+    )
+    prod_meta = products_df.select("product_id", "category", "subcategory", "target_gender", "target_age_group")
+    enriched = scored_events_df.select("user_id", "product_id", "event_timestamp", "decayed_points").join(
+        prod_meta, on="product_id", how="inner"
+    )
+    subcat_sim_df = _build_subcategory_similarity(
+        enriched, cooccurrence_weight=cooccurrence_weight, transition_weight=transition_weight
+    )
+    cat_sim_df = _build_category_similarity(
+        enriched,
+        prod_meta,
+        cooccurrence_weight=cooccurrence_weight,
+        transition_weight=transition_weight,
+        incompatible_demographic_multiplier=incompatible_demographic_multiplier,
+    )
     return subcat_sim_df, cat_sim_df
 
 
@@ -491,19 +472,12 @@ def _compute_behavioral_pairs(
     diff_session_weight: float = DEFAULT_DIFF_SESSION_WEIGHT,
 ) -> DataFrame:
     """Join user-item interactions within temporal window and aggregate pairwise behavioral signals."""
-    # Palantir style guide: Decompose complex join condition into named Column variables
     same_user = F.col("a.user_id") == F.col("b.user_id")
     diff_product = F.col("a.product_id") != F.col("b.product_id")
     time_delta_sec = F.abs(F.unix_timestamp(F.col("b.last_ts")) - F.unix_timestamp(F.col("a.first_ts")))
-    within_window = time_delta_sec <= F.lit(window_seconds)
-    temporal_join_condition = same_user & diff_product & within_window
+    temporal_join_condition = same_user & diff_product & (time_delta_sec <= F.lit(window_seconds))
 
-    joined_pairs = user_item.alias("a").join(
-        user_item.alias("b"),
-        temporal_join_condition,
-        how="inner",
-    )
-
+    joined_pairs = user_item.alias("a").join(user_item.alias("b"), temporal_join_condition, how="inner")
     annotated_pairs = joined_pairs.withColumns(
         {
             "is_same_session": (F.size(F.array_intersect(F.col("a.sessions"), F.col("b.sessions"))) > F.lit(0)),
@@ -516,7 +490,6 @@ def _compute_behavioral_pairs(
             ),
         }
     )
-
     return annotated_pairs.groupBy(
         F.col("a.product_id").alias("anchor_product_id"),
         F.col("b.product_id").alias("candidate_product_id"),
@@ -543,24 +516,19 @@ def _augment_behavioral_pairs_with_visual(
         F.col("visual_cosine_sim").cast("double").alias("joined_visual_cosine_sim"),
     )
     anchor_win = Window.partitionBy("anchor_product_id")
-
-    # Palantir style guide: Isolate join, annotation, filtering, and schema projection steps
     behavioral_flagged = behavioral_pairs.withColumns({"_is_behavioral": F.lit(1)})
     joined_vis_df = behavioral_flagged.join(
         vis_lookup, on=["anchor_product_id", "candidate_product_id"], how="full_outer"
     )
-
     annotated_vis_df = joined_vis_df.withColumns(
         {
             "_is_behavioral": F.coalesce(F.col("_is_behavioral"), F.lit(0)),
             "_behavioral_candidate_cnt": F.sum(F.coalesce(F.col("_is_behavioral"), F.lit(0))).over(anchor_win),
         }
     )
-
     is_behavioral_candidate = F.col("_is_behavioral") == F.lit(1)
     is_cold_start_needed = F.col("_behavioral_candidate_cnt") < F.lit(cold_start_min_candidates)
     retained_vis_df = annotated_vis_df.filter(is_behavioral_candidate | is_cold_start_needed)
-
     return retained_vis_df.select(
         "anchor_product_id",
         "candidate_product_id",
@@ -609,6 +577,65 @@ def _build_candidate_enrichment_frames(
     return anchor_meta, cand_meta, cand_bestseller
 
 
+def _behavioral_candidate_feature_exprs() -> dict[str, Column]:
+    """Return Tier-1 behavioral co-occurrence, lift, transition, and popularity feature expressions."""
+    has_positive_norms = (F.coalesce(F.col("anchor_norm"), F.lit(0.0)) > F.lit(0.0)) & (
+        F.coalesce(F.col("candidate_norm"), F.lit(0.0)) > F.lit(0.0)
+    )
+    norm_product = F.greatest(F.lit(1e-9), F.col("anchor_norm") * F.col("candidate_norm"))
+    user_product = F.greatest(
+        F.lit(1.0),
+        F.coalesce(F.col("anchor_users"), F.lit(1.0)) * F.coalesce(F.col("candidate_users"), F.lit(1.0)),
+    )
+    return {
+        "cooccurrence_cosine_sim": F.when(
+            has_positive_norms, F.least(F.lit(1.0), F.col("weighted_dot") / norm_product)
+        ).otherwise(F.lit(0.0)),
+        "cooccurrence_lift_ratio": F.when(
+            F.col("co_users") > F.lit(0.0), (F.col("co_users") * F.col("n_users")) / user_product
+        ).otherwise(F.lit(0.0)),
+        "sequential_transition_prob": F.when(
+            F.col("forward_users") > F.lit(0.0),
+            F.col("forward_users") / F.greatest(F.lit(1.0), F.coalesce(F.col("anchor_users"), F.lit(1.0))),
+        ).otherwise(F.lit(0.0)),
+        "same_session_co_rate": F.when(
+            F.col("co_users") > F.lit(0.0),
+            F.col("same_session_users") / F.greatest(F.lit(1.0), F.col("co_users")),
+        ).otherwise(F.lit(0.0)),
+        "candidate_decayed_bestseller_score": F.coalesce(F.col("candidate_decayed_bestseller_score"), F.lit(0.0)),
+        "candidate_conversion_velocity_7d_30d": F.coalesce(F.col("candidate_conversion_velocity_7d_30d"), F.lit(0.0)),
+    }
+
+
+def _merchandising_candidate_feature_exprs() -> dict[str, Column]:
+    """Return Tier-1 pricing, taxonomy, demographic, style, and visual similarity feature expressions."""
+    is_same_gender = F.col("anchor_gender") == F.col("candidate_gender")
+    has_unisex_gender = (F.col("anchor_gender") == F.lit("UNISEX")) | (F.col("candidate_gender") == F.lit("UNISEX"))
+    is_same_subcat = F.col("anchor_subcategory") == F.col("candidate_subcategory")
+    is_same_cat = F.col("anchor_category") == F.col("candidate_category")
+    is_comp_subcat = F.array_contains(F.col("anchor_comp_subcats"), F.col("candidate_subcategory"))
+    same_age_score = F.when(
+        F.col("anchor_age_group") == F.col("candidate_age_group"), F.lit(DEFAULT_SAME_AGE_STYLE_WEIGHT)
+    ).otherwise(F.lit(0.0))
+    same_style_score = F.when(
+        F.col("anchor_style") == F.col("candidate_style"), F.lit(DEFAULT_SAME_AGE_STYLE_WEIGHT)
+    ).otherwise(F.lit(0.0))
+
+    return {
+        "price_ratio_candidate_to_anchor": F.col("candidate_price") / F.greatest(F.lit(1.0), F.col("anchor_price")),
+        "abs_log_price_diff": F.abs(F.log1p(F.col("candidate_price")) - F.log1p(F.col("anchor_price"))),
+        "same_subcategory_flag": F.when(is_same_subcat, F.lit(1.0)).otherwise(F.lit(0.0)),
+        "same_category_flag": F.when(is_same_cat, F.lit(1.0)).otherwise(F.lit(0.0)),
+        "complementary_subcategory_flag": F.when(is_comp_subcat, F.lit(1.0)).otherwise(F.lit(0.0)),
+        "subcategory_similarity_score": F.when(is_same_subcat, F.lit(1.0)).otherwise(
+            F.coalesce(F.col("joined_subcat_sim"), F.lit(0.0))
+        ),
+        "same_gender_target_flag": F.when(is_same_gender | has_unisex_gender, F.lit(1.0)).otherwise(F.lit(0.0)),
+        "same_age_style_cluster_score": same_age_score + same_style_score,
+        "visual_cosine_sim": F.coalesce(F.col("joined_visual_cosine_sim"), F.lit(0.0)).cast("double"),
+    }
+
+
 def _derive_candidate_features(
     enriched_pairs: DataFrame,
     lift_log_normalizer: float = DEFAULT_LIFT_LOG_NORMALIZER,
@@ -620,80 +647,17 @@ def _derive_candidate_features(
     stage1_visual_weight: float = DEFAULT_STAGE1_VISUAL_WEIGHT,
 ) -> DataFrame:
     """Derive 15 Stage-1 ranker features and compute composite Stage-1 similarity score."""
-    # Palantir style guide: Factor boolean gender compatibility into named Column variables
-    is_same_gender = F.col("anchor_gender") == F.col("candidate_gender")
-    has_unisex_gender = (F.col("anchor_gender") == F.lit("UNISEX")) | (F.col("candidate_gender") == F.lit("UNISEX"))
-    is_gender_compatible = is_same_gender | has_unisex_gender
-
-    return enriched_pairs.withColumns(
-        {
-            "cooccurrence_cosine_sim": F.when(
-                (F.coalesce(F.col("anchor_norm"), F.lit(0.0)) > F.lit(0.0))
-                & (F.coalesce(F.col("candidate_norm"), F.lit(0.0)) > F.lit(0.0)),
-                F.least(
-                    F.lit(1.0),
-                    F.col("weighted_dot") / F.greatest(F.lit(1e-9), F.col("anchor_norm") * F.col("candidate_norm")),
-                ),
-            ).otherwise(F.lit(0.0)),
-            "cooccurrence_lift_ratio": F.when(
-                F.col("co_users") > F.lit(0.0),
-                (F.col("co_users") * F.col("n_users"))
-                / F.greatest(
-                    F.lit(1.0),
-                    F.coalesce(F.col("anchor_users"), F.lit(1.0)) * F.coalesce(F.col("candidate_users"), F.lit(1.0)),
-                ),
-            ).otherwise(F.lit(0.0)),
-            "sequential_transition_prob": F.when(
-                F.col("forward_users") > F.lit(0.0),
-                F.col("forward_users") / F.greatest(F.lit(1.0), F.coalesce(F.col("anchor_users"), F.lit(1.0))),
-            ).otherwise(F.lit(0.0)),
-            "same_session_co_rate": F.when(
-                F.col("co_users") > F.lit(0.0),
-                F.col("same_session_users") / F.greatest(F.lit(1.0), F.col("co_users")),
-            ).otherwise(F.lit(0.0)),
-            "candidate_decayed_bestseller_score": F.coalesce(F.col("candidate_decayed_bestseller_score"), F.lit(0.0)),
-            "candidate_conversion_velocity_7d_30d": F.coalesce(
-                F.col("candidate_conversion_velocity_7d_30d"), F.lit(0.0)
-            ),
-            "price_ratio_candidate_to_anchor": F.col("candidate_price") / F.greatest(F.lit(1.0), F.col("anchor_price")),
-            "abs_log_price_diff": F.abs(F.log1p(F.col("candidate_price")) - F.log1p(F.col("anchor_price"))),
-            "same_subcategory_flag": F.when(
-                F.col("anchor_subcategory") == F.col("candidate_subcategory"), F.lit(1.0)
-            ).otherwise(F.lit(0.0)),
-            "same_category_flag": F.when(F.col("anchor_category") == F.col("candidate_category"), F.lit(1.0)).otherwise(
-                F.lit(0.0)
-            ),
-            "complementary_subcategory_flag": F.when(
-                F.array_contains(F.col("anchor_comp_subcats"), F.col("candidate_subcategory")), F.lit(1.0)
-            ).otherwise(F.lit(0.0)),
-            "subcategory_similarity_score": F.when(
-                F.col("anchor_subcategory") == F.col("candidate_subcategory"),
-                F.lit(1.0),
-            ).otherwise(F.coalesce(F.col("joined_subcat_sim"), F.lit(0.0))),
-            "same_gender_target_flag": F.when(is_gender_compatible, F.lit(1.0)).otherwise(F.lit(0.0)),
-            "same_age_style_cluster_score": (
-                F.when(
-                    F.col("anchor_age_group") == F.col("candidate_age_group"), F.lit(DEFAULT_SAME_AGE_STYLE_WEIGHT)
-                ).otherwise(F.lit(0.0))
-                + F.when(
-                    F.col("anchor_style") == F.col("candidate_style"), F.lit(DEFAULT_SAME_AGE_STYLE_WEIGHT)
-                ).otherwise(F.lit(0.0))
-            ),
-            "visual_cosine_sim": F.coalesce(F.col("joined_visual_cosine_sim"), F.lit(0.0)).cast("double"),
-        }
-    ).withColumns(
-        {
-            "stage1_similarity_score": (
-                F.lit(stage1_cosine_weight) * F.col("cooccurrence_cosine_sim")
-                + F.lit(stage1_transition_weight) * F.col("sequential_transition_prob")
-                + F.lit(stage1_lift_weight)
-                * F.least(F.lit(1.0), F.log1p(F.col("cooccurrence_lift_ratio")) / F.lit(lift_log_normalizer))
-                + F.lit(stage1_session_weight) * F.col("same_session_co_rate")
-                + F.lit(stage1_comp_weight) * F.col("complementary_subcategory_flag")
-                + F.lit(stage1_visual_weight) * F.greatest(F.lit(0.0), F.col("visual_cosine_sim"))
-            )
-        }
+    feature_exprs = {**_behavioral_candidate_feature_exprs(), **_merchandising_candidate_feature_exprs()}
+    lift_norm_expr = F.least(F.lit(1.0), F.log1p(F.col("cooccurrence_lift_ratio")) / F.lit(lift_log_normalizer))
+    stage1_score_expr = (
+        F.lit(stage1_cosine_weight) * F.col("cooccurrence_cosine_sim")
+        + F.lit(stage1_transition_weight) * F.col("sequential_transition_prob")
+        + F.lit(stage1_lift_weight) * lift_norm_expr
+        + F.lit(stage1_session_weight) * F.col("same_session_co_rate")
+        + F.lit(stage1_comp_weight) * F.col("complementary_subcategory_flag")
+        + F.lit(stage1_visual_weight) * F.greatest(F.lit(0.0), F.col("visual_cosine_sim"))
     )
+    return enriched_pairs.withColumns(feature_exprs).withColumns({"stage1_similarity_score": stage1_score_expr})
 
 
 def _rank_and_filter_candidates(
@@ -744,50 +708,18 @@ def _rank_and_filter_candidates(
     )
 
 
-def build_product_to_product_candidates(
-    scored_events_df: DataFrame,
-    products_df: DataFrame,
-    bestsellers_df: DataFrame | None = None,
-    subcat_sim_df: DataFrame | None = None,
-    visual_sim_df: DataFrame | None = None,
-    top_k_candidates: int = DEFAULT_TOP_K_CANDIDATES,
-    cooccurrence_window_days: int = DEFAULT_COOCCURRENCE_WINDOW_DAYS,
-    cold_start_min_behavioral_candidates: int = DEFAULT_COLD_START_MIN_CANDIDATES,
-    same_session_weight: float = DEFAULT_SAME_SESSION_WEIGHT,
-    diff_session_weight: float = DEFAULT_DIFF_SESSION_WEIGHT,
+def _join_candidate_enrichment_tables(
+    all_pairs: DataFrame,
+    total_users_df: DataFrame,
+    item_norms: DataFrame,
+    normalized_products: DataFrame,
+    resolved_bestsellers: DataFrame,
+    resolved_subcat_sim: DataFrame,
 ) -> DataFrame:
-    """Compute Stage-1 cosine similarity, lift, visual similarity, cold-start augmentation & 15 ranker features."""
-    normalized_products = products_df.transform(_ensure_product_merchandising_cols)
-    resolved_bestsellers = (
-        bestsellers_df
-        if bestsellers_df is not None
-        else build_category_subcategory_bestsellers(scored_events_df, normalized_products)
-    )
-    if subcat_sim_df is None:
-        resolved_subcat_sim, _ = build_subcategory_and_category_similarities(scored_events_df, normalized_products)
-    else:
-        resolved_subcat_sim = subcat_sim_df
-
-    user_item, total_users_df, item_norms = _compute_user_item_affinities(scored_events_df)
-    window_seconds = float(cooccurrence_window_days * DEFAULT_SECONDS_PER_DAY)
-
-    behavioral_pairs = _compute_behavioral_pairs(
-        user_item,
-        window_seconds=window_seconds,
-        same_session_weight=same_session_weight,
-        diff_session_weight=diff_session_weight,
-    )
-    all_pairs = _augment_behavioral_pairs_with_visual(
-        behavioral_pairs,
-        visual_sim_df=visual_sim_df,
-        cold_start_min_candidates=cold_start_min_behavioral_candidates,
-    )
-
+    """Attach user totals, item norms, product metadata, bestsellers, and subcategory similarities to pairs."""
     anchor_meta, cand_meta, cand_bestseller = _build_candidate_enrichment_frames(
         normalized_products, resolved_bestsellers
     )
-
-    # Palantir style guide: Isolate multi-table join chain into sequential concerns
     pairs_with_norms = (
         all_pairs.crossJoin(total_users_df)
         .join(
@@ -809,20 +741,67 @@ def build_product_to_product_candidates(
             how="left",
         )
     )
-
     pairs_with_meta = pairs_with_norms.join(anchor_meta, on="anchor_product_id", how="inner").join(
         cand_meta, on="candidate_product_id", how="inner"
     )
-
     subcat_sim_lookup = resolved_subcat_sim.select(
         "anchor_subcategory",
         "candidate_subcategory",
         F.col("similarity_score").alias("joined_subcat_sim"),
     )
-    enriched_pairs = pairs_with_meta.join(cand_bestseller, on="candidate_product_id", how="left").join(
+    return pairs_with_meta.join(cand_bestseller, on="candidate_product_id", how="left").join(
         subcat_sim_lookup, on=["anchor_subcategory", "candidate_subcategory"], how="left"
     )
 
+
+def build_product_to_product_candidates(
+    scored_events_df: DataFrame,
+    products_df: DataFrame,
+    bestsellers_df: DataFrame | None = None,
+    subcat_sim_df: DataFrame | None = None,
+    visual_sim_df: DataFrame | None = None,
+    top_k_candidates: int = DEFAULT_TOP_K_CANDIDATES,
+    cooccurrence_window_days: int = DEFAULT_COOCCURRENCE_WINDOW_DAYS,
+    cold_start_min_behavioral_candidates: int = DEFAULT_COLD_START_MIN_CANDIDATES,
+    same_session_weight: float = DEFAULT_SAME_SESSION_WEIGHT,
+    diff_session_weight: float = DEFAULT_DIFF_SESSION_WEIGHT,
+) -> DataFrame:
+    """Compute Stage-1 cosine similarity, lift, visual similarity, cold-start augmentation & 15 ranker features."""
+    logger.debug(
+        "Building Stage-1 product-to-product candidate plan "
+        "(top_k={}, window_days={}, visual_sim={}, cold_start_min={}).",
+        top_k_candidates,
+        cooccurrence_window_days,
+        visual_sim_df is not None,
+        cold_start_min_behavioral_candidates,
+    )
+    normalized_products = products_df.transform(_ensure_product_merchandising_cols)
+    resolved_bestsellers = (
+        bestsellers_df
+        if bestsellers_df is not None
+        else build_category_subcategory_bestsellers(scored_events_df, normalized_products)
+    )
+    resolved_subcat_sim = (
+        subcat_sim_df
+        if subcat_sim_df is not None
+        else build_subcategory_and_category_similarities(scored_events_df, normalized_products)[0]
+    )
+
+    user_item, total_users_df, item_norms = _compute_user_item_affinities(scored_events_df)
+    behavioral_pairs = _compute_behavioral_pairs(
+        user_item,
+        window_seconds=float(cooccurrence_window_days * DEFAULT_SECONDS_PER_DAY),
+        same_session_weight=same_session_weight,
+        diff_session_weight=diff_session_weight,
+    )
+    all_pairs = _augment_behavioral_pairs_with_visual(
+        behavioral_pairs,
+        visual_sim_df=visual_sim_df,
+        cold_start_min_candidates=cold_start_min_behavioral_candidates,
+    )
+    enriched_pairs = _join_candidate_enrichment_tables(
+        all_pairs, total_users_df, item_norms, normalized_products, resolved_bestsellers, resolved_subcat_sim
+    )
     featured = _derive_candidate_features(enriched_pairs)
     return _rank_and_filter_candidates(featured, top_k_candidates=top_k_candidates)
 
@@ -830,6 +809,7 @@ def build_product_to_product_candidates(
 def pack_product_to_product_top30(p2p_ranked_df: DataFrame, top_k: int = 30) -> DataFrame:
     """Pack top-K neighbors into 1 row per anchor_product_id (`top_30_candidates ARRAY<STRUCT>`)."""
     score_col = "lgbm_rank_score" if "lgbm_rank_score" in p2p_ranked_df.columns else "stage1_similarity_score"
+    logger.debug("Packing top-{} product-to-product candidates using score column '{}'.", top_k, score_col)
     visual_col = (
         F.coalesce(F.col("visual_cosine_sim").cast("double"), F.lit(0.0))
         if "visual_cosine_sim" in p2p_ranked_df.columns

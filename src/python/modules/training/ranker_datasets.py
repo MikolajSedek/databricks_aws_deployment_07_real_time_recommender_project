@@ -8,6 +8,7 @@ from typing import cast
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+from loguru import logger
 from pydantic import ConfigDict
 from pydantic.dataclasses import dataclass
 from pyspark.sql import DataFrame
@@ -20,6 +21,7 @@ from src.python.modules.features.similarity_engineering import (
     score_events_with_points_and_decay,
 )
 from src.python.modules.utils.config import RANKER_FEATURE_COLUMNS
+from src.python.modules.utils.progress import iter_with_progress
 
 # Temporal window constants
 DEFAULT_SECONDS_IN_DAY: int = 86400  # 24-hour interaction attribution window
@@ -148,6 +150,7 @@ def _convert_candidates_to_fold_dataset(joined_df: DataFrame, fold_name: str) ->
     """Convert Spark candidate and label DataFrame into an immutable pandas RankingFoldDataset."""
     pdf = cast(pd.DataFrame, joined_df.toPandas())
     if pdf.empty:
+        logger.warning("Ranking fold '{}' produced 0 candidate rows.", fold_name)
         empty_features = pd.DataFrame(columns=list(RANKER_FEATURE_COLUMNS))
         return RankingFoldDataset(
             features_df=empty_features,
@@ -162,6 +165,14 @@ def _convert_candidates_to_fold_dataset(joined_df: DataFrame, fold_name: str) ->
     anchor_ids = [str(x) for x in grouped_counts.index.tolist()]
     features_df = pdf.loc[:, list(RANKER_FEATURE_COLUMNS)].astype(float).reset_index(drop=True)
     labels = pdf["relevance_label"].astype(int).reset_index(drop=True)
+    positive_rows = int((labels > 0).sum())
+    logger.info(
+        "Built ranking fold '{}': {} rows across {} anchor groups ({} positive labels).",
+        fold_name,
+        len(features_df),
+        len(group_sizes),
+        positive_rows,
+    )
 
     return RankingFoldDataset(
         features_df=features_df,
@@ -183,6 +194,15 @@ def _build_single_disjoint_fold(
     top_k_candidates: int = 50,
 ) -> RankingFoldDataset:
     """Compute Stage-1 features inside [feature_start, feature_end) and graded labels in [feature_end, label_end)."""
+    logger.debug(
+        "Constructing disjoint fold '{}': features=[{}, {}), labels=[{}, {}), top_k={}.",
+        fold_name,
+        feature_start.isoformat(),
+        feature_end.isoformat(),
+        feature_end.isoformat(),
+        label_end.isoformat(),
+        top_k_candidates,
+    )
     base_events = (
         silver_events_df
         if "event_timestamp" in silver_events_df.columns
@@ -257,6 +277,12 @@ def build_disjoint_ranking_folds(
     items remains modest relative to Stage-1 visual retrieval.
     """
     t_ref = reference_time.astimezone(UTC) if reference_time.tzinfo else reference_time.replace(tzinfo=UTC)
+    logger.info(
+        "Building disjoint temporal ranking folds at reference_time={} (top_k_candidates={}, visual_sim={}).",
+        t_ref.isoformat(),
+        top_k_candidates,
+        visual_sim_df is not None,
+    )
 
     train_fold = _build_single_disjoint_fold(
         silver_events_df=silver_events_df,
@@ -313,13 +339,26 @@ def detect_single_feature_ranking_leakage(
 ) -> dict[str, float]:
     """Fail-fast leakage guard verifying no single feature trivially reproduces future relevance labels."""
     if train_fold.features_df.empty or val_fold.features_df.empty:
+        logger.warning("Skipping single-feature leakage guard because train or validation fold is empty.")
         return {}
 
     per_feature_ndcg: dict[str, float] = {}
     y_train = train_fold.labels.to_numpy(dtype=float)
     y_val = val_fold.labels.to_numpy(dtype=float)
+    feature_columns = list(train_fold.features_df.columns)
+    logger.info(
+        "Running single-feature leakage guard across {} features (threshold NDCG@{}<={:.2f}).",
+        len(feature_columns),
+        eval_at_k,
+        max_allowed_single_feature_ndcg,
+    )
 
-    for col_name in train_fold.features_df.columns:
+    for col_name in iter_with_progress(
+        feature_columns,
+        "Running single-feature leakage probes",
+        total=len(feature_columns),
+        unit="feature",
+    ):
         stump = lgb.LGBMRanker(
             objective="lambdarank",
             n_estimators=probe_estimators,
@@ -340,8 +379,19 @@ def detect_single_feature_ranking_leakage(
         score = _compute_ndcg_at_k_numpy(y_val, preds, val_fold.group_sizes, k=eval_at_k)
         per_feature_ndcg[str(col_name)] = score
         if score > max_allowed_single_feature_ndcg:
+            logger.error(
+                "Target leakage detected on feature '{}': val NDCG@{}={:.4f} > threshold {:.4f}.",
+                col_name,
+                eval_at_k,
+                score,
+                max_allowed_single_feature_ndcg,
+            )
             raise ValueError(
                 f"Potential target leakage detected: single feature '{col_name}' achieved "
                 f"validation NDCG@{eval_at_k}={score:.4f} > threshold {max_allowed_single_feature_ndcg:.4f}."
             )
+    logger.debug(
+        "Single-feature leakage guard completed (max_ndcg={:.4f}).",
+        max(per_feature_ndcg.values(), default=0.0),
+    )
     return per_feature_ndcg

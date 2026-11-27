@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import importlib
-import logging
 import os
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sized
 from typing import Any
 
+from loguru import logger
 from pydantic.dataclasses import dataclass
 
 from src.python.modules.ingestion.event_simulator import iterate_live_session_events
-
-logger = logging.getLogger(__name__)
+from src.python.modules.utils.progress import ProgressTracker
 
 
 @dataclass(frozen=True)
@@ -48,7 +47,7 @@ class _TrackingAckCallback:
         with self._lock:
             self.error_count += 1
             self.last_error = f"offset={offset}: {error_message}"
-        logger.warning("Zerobus AckCallback error at offset=%s: %s", offset, error_message)
+        logger.warning("Zerobus AckCallback error at offset={}: {}", offset, error_message)
 
 
 def _create_zerobus_stream(
@@ -70,6 +69,45 @@ def _create_zerobus_stream(
     return sdk.create_stream(client_id, client_secret, table_properties, stream_options)
 
 
+def _resolve_zerobus_stream(
+    *,
+    target_table_fqn: str,
+    server_endpoint: str | None,
+    workspace_url: str | None,
+    stream_factory: Any | None,
+    ack_callback: _TrackingAckCallback,
+) -> Any:
+    """Open a Zerobus stream via an injected factory or validated runtime OAuth environment variables."""
+    if stream_factory is not None:
+        return stream_factory(target_table_fqn, ack_callback)
+
+    resolved_endpoint = server_endpoint or os.environ.get("ZEROBUS_SERVER_ENDPOINT", "")
+    resolved_workspace = workspace_url or os.environ.get("DATABRICKS_HOST", "")
+    client_id = os.environ.get("DATABRICKS_CLIENT_ID", "")
+    client_secret = os.environ.get("DATABRICKS_CLIENT_SECRET", "")
+    if not all((resolved_endpoint, resolved_workspace, client_id, client_secret)):
+        raise ValueError(
+            "Zerobus ingestion requires runtime environment variables: "
+            "ZEROBUS_SERVER_ENDPOINT, DATABRICKS_HOST, DATABRICKS_CLIENT_ID, DATABRICKS_CLIENT_SECRET."
+        )
+    return _create_zerobus_stream(
+        target_table_fqn=target_table_fqn,
+        server_endpoint=resolved_endpoint,
+        workspace_url=resolved_workspace,
+        client_id=client_id,
+        client_secret=client_secret,
+        ack_callback=ack_callback,
+    )
+
+
+def _enqueue_record(stream: Any, record: dict[str, Any]) -> None:
+    """Submit a single record using the non-blocking offset API when supported by the Zerobus stream."""
+    if hasattr(stream, "ingest_record_offset"):
+        stream.ingest_record_offset(record)
+    else:
+        stream.ingest_record(record)
+
+
 def publish_events_via_zerobus(
     events: Iterable[dict[str, Any]],
     target_table_fqn: str,
@@ -79,42 +117,26 @@ def publish_events_via_zerobus(
     stream_factory: Any | None = None,
 ) -> ZerobusPublishStats:
     """Stream interaction records non-blockingly over Zerobus gRPC using runtime OAuth env vars."""
-    resolved_endpoint = server_endpoint or os.environ.get("ZEROBUS_SERVER_ENDPOINT", "")
-    resolved_workspace = workspace_url or os.environ.get("DATABRICKS_HOST", "")
-    client_id = os.environ.get("DATABRICKS_CLIENT_ID", "")
-    client_secret = os.environ.get("DATABRICKS_CLIENT_SECRET", "")
-
-    if stream_factory is None and not all((resolved_endpoint, resolved_workspace, client_id, client_secret)):
-        raise ValueError(
-            "Zerobus ingestion requires runtime environment variables: "
-            "ZEROBUS_SERVER_ENDPOINT, DATABRICKS_HOST, DATABRICKS_CLIENT_ID, DATABRICKS_CLIENT_SECRET."
-        )
-
     callback = _TrackingAckCallback()
-    stream = (
-        stream_factory(target_table_fqn, callback)
-        if stream_factory is not None
-        else _create_zerobus_stream(
-            target_table_fqn=target_table_fqn,
-            server_endpoint=resolved_endpoint,
-            workspace_url=resolved_workspace,
-            client_id=client_id,
-            client_secret=client_secret,
-            ack_callback=callback,
-        )
+    stream = _resolve_zerobus_stream(
+        target_table_fqn=target_table_fqn,
+        server_endpoint=server_endpoint,
+        workspace_url=workspace_url,
+        stream_factory=stream_factory,
+        ack_callback=callback,
     )
 
     enqueued = 0
+    total_events = len(events) if isinstance(events, Sized) else None
     try:
-        for record in events:
-            if hasattr(stream, "ingest_record_offset"):
-                stream.ingest_record_offset(record)
-            else:
-                stream.ingest_record(record)
-            enqueued += 1
-            if flush_interval > 0 and enqueued % flush_interval == 0:
-                stream.flush()
-        stream.flush()
+        with ProgressTracker(desc="Publishing events via Zerobus", total=total_events, unit="event") as progress:
+            for record in events:
+                _enqueue_record(stream, record)
+                enqueued += 1
+                progress.update(1)
+                if flush_interval > 0 and enqueued % flush_interval == 0:
+                    stream.flush()
+            stream.flush()
     finally:
         if hasattr(stream, "close"):
             stream.close()

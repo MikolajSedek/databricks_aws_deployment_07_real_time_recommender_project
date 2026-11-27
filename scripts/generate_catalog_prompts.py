@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 import click
+from loguru import logger
 
 from src.python.modules.ingestion.catalog_generator import export_catalog_manifest_and_prompts
 from src.python.modules.utils.config import RecommenderProjectConfig
@@ -34,6 +35,12 @@ def main(manifest_path: str, prompts_path: str, volume_base_path: str, check: bo
     """Generate deterministic 360-product catalog manifest and 40 copy-paste Gemini 3x3 grid prompts."""
     manifest = Path(manifest_path)
     prompts = Path(prompts_path)
+    logger.info(
+        "Running generate_catalog_prompts (manifest='{}', prompts='{}', check={}).",
+        manifest_path,
+        prompts_path,
+        check,
+    )
 
     if check:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -45,13 +52,16 @@ def main(manifest_path: str, prompts_path: str, volume_base_path: str, check: bo
                 volume_base_path=volume_base_path,
             )
             if not manifest.is_file() or not prompts.is_file():
+                logger.error("Missing generated artifacts: {} or {}", manifest, prompts)
                 raise click.ClickException(f"Missing generated artifacts: {manifest} or {prompts}")
             if manifest.read_text(encoding="utf-8") != tmp_manifest.read_text(encoding="utf-8") or prompts.read_text(
                 encoding="utf-8"
             ) != tmp_prompts.read_text(encoding="utf-8"):
+                logger.error("Catalog manifest or Gemini grid prompts are out of sync.")
                 raise click.ClickException(
                     "Catalog manifest or Gemini grid prompts are out of sync; re-run without --check."
                 )
+        logger.info("Drift check passed for '{}' and '{}'.", manifest_path, prompts_path)
         click.echo(f"Check passed: {manifest_path} and {prompts_path} are up to date.")
         return
 
@@ -60,6 +70,7 @@ def main(manifest_path: str, prompts_path: str, volume_base_path: str, check: bo
         prompts_path=prompts,
         volume_base_path=volume_base_path,
     )
+    logger.info("Generated {} SKUs across {} Gemini 3x3 grids.", len(products), len(grids))
     click.echo(
         f"Generated {len(products)} SKUs across {len(grids)} Gemini 3x3 grids -> {manifest_path} & {prompts_path}"
     )

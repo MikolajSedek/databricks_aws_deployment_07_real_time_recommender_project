@@ -26,3 +26,7 @@ env:
   # Bound via resources.apps.recommender_webui_app.resources in databricks.yml (zero hardcoded env paths here).
   - name: PGHOST
     valueFrom: "database"
+  - name: PRODUCT_IMAGES_VOLUME_PATH
+    valueFrom: "product-images-volume"
+  - name: ZEROBUS_TARGET_TABLE
+    valueFrom: "zerobus-events-table"

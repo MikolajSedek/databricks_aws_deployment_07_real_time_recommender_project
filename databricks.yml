@@ -18,11 +18,32 @@ variables:
     description: "Workspace directory isolating MLflow 3 experiments per bundle target"
     default: "/Shared/realtime_recommender/${bundle.target}"
   lakebase_project_id:
-    description: "Databricks Lakebase Autoscaling Postgres project ID"
+    description: "Databricks Lakebase Autoscaling Postgres project ID (configured with 5-minute scale-to-zero)"
     default: "recommender-oltp-${bundle.target}"
   lakebase_branch_id:
     description: "Lakebase Postgres branch ID"
     default: "production"
+  lakebase_endpoint_id:
+    description: "Lakebase Postgres compute endpoint ID used by the native Structured Streaming Lakebase sink"
+    default: "primary"
+  lakebase_host:
+    description: "Lakebase Postgres endpoint hostname passed to training warm-seed/fallback jobs (auto-discovered if empty)"
+    default: ""
+  lakebase_sink_batch_size:
+    description: "Maximum rows per transaction for the native Databricks Lakebase Structured Streaming sink"
+    default: "500"
+  lakebase_sink_batch_interval:
+    description: "Spark duration flush interval for the native Databricks Lakebase Structured Streaming sink"
+    default: "100 milliseconds"
+  small_ec2_node_type:
+    description: "Small AWS EC2 instance type for single-node batch jobs, Lakeflow SDP, and streaming driver"
+    default: "m5a.xlarge"
+  streaming_ec2_node_type:
+    description: "Memory-optimized small AWS NVMe EC2 worker (32GB RAM, 4 vCPU, 150GB NVMe) for RocksDB + PyArrow streaming"
+    default: "r5d.xlarge"
+  precomputed_embeddings_csv:
+    description: "Workspace path to locally/Colab precomputed 1D SigLIP image embeddings CSV"
+    default: "${workspace.file_path}/assets/product_image_embeddings.csv"
   enable_test_event_trigger:
     description: "Enable audited dev Zerobus test-event trigger bar (must remain 'false' in staging/prod)"
     default: "false"
@@ -51,13 +72,53 @@ variables:
     default: ""
 
 resources:
+  postgres_projects:
+    recommender_oltp:
+      project_id: "${var.lakebase_project_id}"
+      display_name: "${var.lakebase_project_id}"
+      pg_version: 17
+      default_endpoint_settings:
+        autoscaling_limit_min_cu: 1
+        autoscaling_limit_max_cu: 1
+        suspend_timeout_duration: "300s"
+
+  # NOTE: Unity Catalog schemas (bronze, silver, gold, ml_features, ml_models, ml_traces) are idempotently provisioned
+  # by `bootstrap_catalog_and_backfill` (`CREATE SCHEMA IF NOT EXISTS`) rather than `resources.schemas` because DAB
+  # `mode: development` prefixes `resources.schemas.*.name` with `dev_<user>_`.
+  volumes:
+    product_images:
+      catalog_name: "${var.catalog}"
+      schema_name: "gold"
+      name: "product_images"
+      volume_type: "MANAGED"
+      comment: "Managed volume hosting 360 per-product 256x256 WebP studio thumbnails + SVG fallback"
+    streaming_checkpoints:
+      catalog_name: "${var.catalog}"
+      schema_name: "silver"
+      name: "streaming_checkpoints"
+      volume_type: "MANAGED"
+      comment: "Managed volume hosting RocksDB changelog checkpoints for Structured Streaming"
+
   pipelines:
     recommender_silver_events_sdp:
       name: "[${bundle.target}] Real-Time Recommender Silver Events SDP"
       catalog: "${var.catalog}"
       schema: "silver"
-      serverless: true
+      serverless: false
+      photon: false
+      edition: "PRO"
+      channel: "CURRENT"
       continuous: false
+      clusters:
+        - label: "default"
+          node_type_id: "${var.small_ec2_node_type}"
+          num_workers: 0
+          spark_conf:
+            spark.databricks.cluster.profile: "singleNode"
+            spark.master: "local[*]"
+          custom_tags:
+            ResourceClass: "SingleNode"
+      root_path: "${workspace.file_path}"
       libraries:
         - file:
             path: "./src/python/pipelines/lakeflow_silver_events_sdp.py"
@@ -68,10 +129,10 @@ resources:
     recommender_batch_bootstrap_and_train:
       name: "[${bundle.target}] Recommender Bootstrap, Visual Embeddings, Similarity & LGBMRanker Workflow"
       description: >-
-        Bootstraps 360-SKU catalog & 30d/90d historical event backfill, runs Lakeflow Silver SDP and
-        SHA-256 incremental visual image embeddings (SigLIP + adaptive Exact/HNSW ANN) in parallel,
-        computes time-decayed similarities & bestsellers, trains MLflow 3 15-feature LGBMRanker with
-        Spark Optuna and TreeSHAP, promotes @Champion, and warm-seeds Lakebase Postgres for all 2,000 users.
+        Bootstraps 360-SKU catalog, studio Volume thumbnails & 30d/90d historical event backfill, runs Lakeflow
+        Silver SDP and precomputed-CSV / SHA-256 cached visual image embeddings (SigLIP + adaptive Exact/HNSW ANN)
+        in parallel, computes time-decayed similarities & bestsellers, trains MLflow 3 15-feature LGBMRanker with
+        Spark Optuna and TreeSHAP, promotes @Champion, and warm-seeds Lakebase Postgres (snapshots + online dims).
       # Databricks Service Principal Application ID executing batch workflows headlessly.
       # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
       run_as:
@@ -81,66 +142,58 @@ resources:
         project: "realtime_recommender"
         env: "${bundle.target}"
         workload: "batch_training"
-      performance_target: STANDARD
-      environments:
-        - environment_key: recommender_serverless_env
-          spec:
-            environment_version: "4"
-            dependencies:
-              - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
-              - "click>=8.1.7,<9.0.0"
-              - "lightgbm>=4.5.0,<5.0.0"
-              - "mlflow>=3.5.1,<4.0.0"
-              - "optuna>=4.1.0,<5.0.0"
-              - "pillow>=11.0.0,<12.0.0"
-              - "psycopg[binary,pool]>=3.2.0,<4.0.0"
-              - "scikit-learn>=1.5.0,<2.0.0"
-              - "shap>=0.46.0,<1.0.0"
-        - environment_key: recommender_vision_serverless_env
-          spec:
-            environment_version: "4"
-            dependencies:
-              - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
-              - "click>=8.1.7,<9.0.0"
-              - "faiss-cpu>=1.9.0,<2.0.0"
-              - "mlflow>=3.5.1,<4.0.0"
-              - "pillow>=11.0.0,<12.0.0"
-              - "torch>=2.5.0,<3.0.0"
-              - "transformers>=4.46.0,<5.0.0"
+      job_clusters:
+        - job_cluster_key: small_ec2_batch_cluster
+          new_cluster:
+            spark_version: "16.4.x-scala2.12"
+            node_type_id: "${var.small_ec2_node_type}"
+            num_workers: 0
+            data_security_mode: "SINGLE_USER"
+            spark_conf:
+              spark.databricks.cluster.profile: "singleNode"
+              spark.master: "local[*]"
+            custom_tags:
+              ResourceClass: "SingleNode"
       tasks:
         - task_key: bootstrap_catalog_and_backfill
-          description: "Provision UC schemas/tables, sync fallback Volume images, and backfill 30d + 90d historical events."
-          environment_key: recommender_serverless_env
+          description: "Provision UC schemas/tables, sync studio Volume thumbnails, grant Zerobus SP access, and backfill 30d + 90d events."
+          job_cluster_key: small_ec2_batch_cluster
           timeout_seconds: 1800
-          max_retries: 1
-          min_retry_interval_millis: 60000
+          max_retries: 0
+          libraries:
+            - whl: "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
           python_wheel_task:
             package_name: databricks_realtime_recommender
-            entry_point: bootstrap-catalog-and-backfill
+            entry_point: bootstrap_catalog_and_backfill
             parameters:
               - "--catalog"
               - "${var.catalog}"
+              - "--ingest-service-principal-id"
+              - "${var.deploy_service_principal_id}"
+              - "--sliced-thumbnails-dir"
+              - "${workspace.file_path}/assets/sliced_thumbnails"
 
         - task_key: refresh_silver_sdp
           description: "Run Lakeflow Spark Declarative Pipeline for deduplicated Silver events, quarantine, and seed."
           depends_on:
             - task_key: bootstrap_catalog_and_backfill
           timeout_seconds: 3600
-          max_retries: 1
+          max_retries: 0
           pipeline_task:
             pipeline_id: "${resources.pipelines.recommender_silver_events_sdp.id}"
 
         - task_key: compute_visual_embeddings
-          description: "Compute SHA-256 cached 1D product image embeddings (SigLIP) and adaptive Exact/HNSW visual similarity."
+          description: "Load precomputed local/Colab 1D SigLIP image embeddings CSV (with SHA-256 cache) and compute visual similarity."
           depends_on:
             - task_key: bootstrap_catalog_and_backfill
-          environment_key: recommender_vision_serverless_env
+          job_cluster_key: small_ec2_batch_cluster
           timeout_seconds: 3600
-          max_retries: 1
-          min_retry_interval_millis: 60000
+          max_retries: 0
+          libraries:
+            - whl: "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
           python_wheel_task:
             package_name: databricks_realtime_recommender
-            entry_point: compute-visual-embeddings
+            entry_point: compute_visual_embeddings
             parameters:
               - "--catalog"
               - "${var.catalog}"
@@ -152,19 +205,22 @@ resources:
               - "${var.visual_embedding_model_revision}"
               - "--ai-gateway-endpoint"
               - "${var.visual_ai_gateway_endpoint}"
+              - "--precomputed-csv"
+              - "${var.precomputed_embeddings_csv}"
 
         - task_key: train_similarity_and_ranker
           description: "Build decayed similarity/bestseller tables, train 15-feature MLflow 3 LGBMRanker @Champion, and warm-seed Lakebase."
           depends_on:
             - task_key: refresh_silver_sdp
             - task_key: compute_visual_embeddings
-          environment_key: recommender_serverless_env
+          job_cluster_key: small_ec2_batch_cluster
           timeout_seconds: 5400
-          max_retries: 1
-          min_retry_interval_millis: 60000
+          max_retries: 0
+          libraries:
+            - whl: "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
           python_wheel_task:
             package_name: databricks_realtime_recommender
-            entry_point: train-similarity-and-ranker
+            entry_point: train_similarity_and_ranker
             parameters:
               - "--catalog"
               - "${var.catalog}"
@@ -172,12 +228,18 @@ resources:
               - "${var.experiment_root}/lgbm_product_similarity_ranker"
               - "--trace-warehouse-id"
               - "${var.trace_warehouse_id}"
+              - "--lakebase-host"
+              - "${var.lakebase_host}"
+              - "--lakebase-project-id"
+              - "${var.lakebase_project_id}"
+              - "--lakebase-branch-id"
+              - "${var.lakebase_branch_id}"
 
     recommender_refresh_visual_embeddings:
       name: "[${bundle.target}] On-Demand Visual Image Embeddings & Similarity Refresh"
       description: >-
-        Lightweight Serverless CPU job that incrementally embeds newly uploaded/changed WebP product thumbnails
-        (SHA-256 cached) using SigLIP and refreshes product_visual_similarity via adaptive Exact/HNSW retrieval.
+        Lightweight small AWS EC2 single-node job that loads precomputed local/Colab 1D image embeddings CSV
+        (SHA-256 cached) and refreshes product_visual_similarity via adaptive Exact/HNSW retrieval.
       # Databricks Service Principal Application ID executing on-demand visual embedding refresh.
       # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
       run_as:
@@ -187,29 +249,29 @@ resources:
         project: "realtime_recommender"
         env: "${bundle.target}"
         workload: "visual_embeddings"
-      performance_target: STANDARD
-      environments:
-        - environment_key: recommender_vision_serverless_env
-          spec:
-            environment_version: "4"
-            dependencies:
-              - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
-              - "click>=8.1.7,<9.0.0"
-              - "faiss-cpu>=1.9.0,<2.0.0"
-              - "mlflow>=3.5.1,<4.0.0"
-              - "pillow>=11.0.0,<12.0.0"
-              - "torch>=2.5.0,<3.0.0"
-              - "transformers>=4.46.0,<5.0.0"
+      job_clusters:
+        - job_cluster_key: small_ec2_visual_cluster
+          new_cluster:
+            spark_version: "16.4.x-scala2.12"
+            node_type_id: "${var.small_ec2_node_type}"
+            num_workers: 0
+            data_security_mode: "SINGLE_USER"
+            spark_conf:
+              spark.databricks.cluster.profile: "singleNode"
+              spark.master: "local[*]"
+            custom_tags:
+              ResourceClass: "SingleNode"
       tasks:
         - task_key: compute_visual_embeddings
-          description: "Incrementally compute 1D image vectors and top-K visual cosine similarity into Unity Catalog."
-          environment_key: recommender_vision_serverless_env
+          description: "Load precomputed 1D image vectors and compute top-K visual cosine similarity into Unity Catalog."
+          job_cluster_key: small_ec2_visual_cluster
           timeout_seconds: 3600
-          max_retries: 1
-          min_retry_interval_millis: 60000
+          max_retries: 0
+          libraries:
+            - whl: "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
           python_wheel_task:
             package_name: databricks_realtime_recommender
-            entry_point: compute-visual-embeddings
+            entry_point: compute_visual_embeddings
             parameters:
               - "--catalog"
               - "${var.catalog}"
@@ -221,12 +283,16 @@ resources:
               - "${var.visual_embedding_model_revision}"
               - "--ai-gateway-endpoint"
               - "${var.visual_ai_gateway_endpoint}"
+              - "--precomputed-csv"
+              - "${var.precomputed_embeddings_csv}"
 
     recommender_realtime_carousel_stream:
-      name: "[${bundle.target}] Real-Time Stateful Recommender Stream (RocksDB -> Lakebase)"
+      name: "[${bundle.target}] Real-Time Stateful Recommender Stream (RocksDB -> Native Lakebase Sink)"
       description: >-
-        Continuous Structured Streaming transformWithState job running on a fixed-size AWS NVMe
-        Classic cluster with RocksDB changelog checkpointing and atomic 2-table Lakebase upserts.
+        Continuous Structured Streaming transformWithState job on DBR 18 LTS using a memory-optimized AWS NVMe
+        Classic EC2 worker (1x r5d.xlarge, 32GB RAM + 150GB NVMe) with a small m5a.xlarge driver,
+        bounded-memory RocksDB changelog checkpointing, and the native Databricks Lakebase Structured Streaming
+        sink (format='postgresql') with automatic Service Principal OAuth and transactional upserts.
       # Databricks Service Principal Application ID executing the continuous streaming job.
       # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
       run_as:
@@ -245,43 +311,70 @@ resources:
       job_clusters:
         - job_cluster_key: realtime_rocksdb_streaming_cluster
           new_cluster:
-            spark_version: "16.4.x-scala2.12"
-            node_type_id: "i3.xlarge"
-            num_workers: 2
+            spark_version: "18.x-scala2.13"
+            driver_node_type_id: "${var.small_ec2_node_type}"
+            node_type_id: "${var.streaming_ec2_node_type}"
+            num_workers: 1
             data_security_mode: "SINGLE_USER"
             spark_conf:
               spark.databricks.photon.enabled: "false"
-              spark.sql.shuffle.partitions: "16"
+              spark.sql.shuffle.partitions: "8"
               spark.sql.streaming.stateStore.providerClass: >-
                 org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
               spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled: "true"
+              spark.sql.streaming.stateStore.rocksdb.boundedMemoryUsage: "true"
       tasks:
         - task_key: run_realtime_carousel_stream
-          description: "Stream bronze raw_user_events through transformWithState 4-tier cascade into Lakebase Postgres."
+          description: "Stream bronze raw_user_events through transformWithState 4-tier cascade into native Lakebase Postgres sink."
           job_cluster_key: realtime_rocksdb_streaming_cluster
-          max_retries: -1
-          min_retry_interval_millis: 30000
           libraries:
             - whl: "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
           python_wheel_task:
             package_name: databricks_realtime_recommender
-            entry_point: run-realtime-carousel-stream
+            entry_point: run_realtime_carousel_stream
             parameters:
               - "--catalog"
               - "${var.catalog}"
+              - "--sink-mode"
+              - "native"
+              - "--lakebase-endpoint"
+              - "${var.lakebase_project_id}.${var.lakebase_branch_id}.${var.lakebase_endpoint_id}"
+              - "--lakebase-project-id"
+              - "${var.lakebase_project_id}"
+              - "--lakebase-branch-id"
+              - "${var.lakebase_branch_id}"
+              - "--lakebase-endpoint-id"
+              - "${var.lakebase_endpoint_id}"
+              - "--sink-batch-size"
+              - "${var.lakebase_sink_batch_size}"
+              - "--sink-batch-interval"
+              - "${var.lakebase_sink_batch_interval}"
 
   apps:
+    # Databricks Apps runs exclusively on platform-managed serverless app compute (cannot use classic EC2 clusters).
     recommender_webui_app:
       name: "recommender-webui-${bundle.target}"
       description: "Workspace-private Dash WebUI for real-time recommender inspection (Databricks workspace users only)"
       source_code_path: "./src/apps/recommender_webui"
       resources:
         - name: "database"
-          description: "Lakebase Autoscaling Postgres serving database bound per bundle target"
-          database:
-            instance_name: "${var.lakebase_project_id}"
-            database_name: "databricks_postgres"
+          description: "Lakebase Autoscaling Postgres serving database bound per bundle target (5-min scale-to-zero)"
+          postgres:
+            branch: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch_id}"
+            database: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch_id}/databases/databricks-postgres"
             permission: "CAN_CONNECT_AND_CREATE"
+        - name: "product-images-volume"
+          description: "Unity Catalog Managed Volume hosting 360 256x256 WebP product thumbnails"
+          uc_securable:
+            securable_type: "VOLUME"
+            securable_full_name: "${var.catalog}.gold.product_images"
+            permission: "READ_VOLUME"
+        - name: "zerobus-events-table"
+          description: "Unity Catalog Bronze raw_user_events table for optional audited dev Zerobus test-event dispatch"
+          uc_securable:
+            securable_type: "TABLE"
+            securable_full_name: "${var.catalog}.bronze.raw_user_events"
+            permission: "MODIFY"
       permissions:
         # Strictly scoped to authenticated Databricks workspace users (zero public exposure)
         - level: "CAN_USE"
@@ -299,13 +392,15 @@ targets:
       profile: dev
       root_path: ~/.bundle/${bundle.name}/${bundle.target}
     variables:
-      catalog: "recommender_dev"
+      catalog: "data_engineering_dev"
       experiment_root: "/Workspace/Users/${workspace.current_user.userName}/realtime_recommender/${bundle.target}"
-      app_viewer_group: "recommender_dev_users"
+      lakebase_host: "ep-red-mountain-d7uddhsf.database.eu-central-1.cloud.databricks.com"
+      app_viewer_group: "users"
       enable_test_event_trigger: "true"
       # Dev-only placeholder SP ID; override via BUNDLE_VAR_deploy_service_principal_id for headless CI deploys.
       # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
-      deploy_service_principal_id: "dev-service-principal-override-required"
+      deploy_service_principal_id: "56f6251b-9f74-428e-98d7-d03e6a8fdaad"
+      trace_warehouse_id: "bc82bc9b4baa4c00"
 
   staging:
     mode: production

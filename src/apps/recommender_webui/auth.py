@@ -6,6 +6,7 @@ import os
 from typing import Any, Final
 
 from flask import Flask, Response, jsonify, request
+from loguru import logger
 
 _LOCKED_AUTH_ENVIRONMENTS: Final[frozenset[str]] = frozenset({"prod", "production", "staging"})
 
@@ -25,16 +26,26 @@ def _is_auth_required() -> bool:
 
 def register_workspace_auth_guard(server: Flask) -> None:
     """Attach a fail-closed before_request hook ensuring only authenticated workspace users access the app."""
+    logger.info(
+        "Registered Databricks workspace user authentication guard (locked_envs={}).",
+        sorted(_LOCKED_AUTH_ENVIRONMENTS),
+    )
 
     @server.before_request
     def _enforce_databricks_workspace_user() -> tuple[Response, int] | None:
+        """Reject unauthenticated requests unless hitting /healthz or local dev auth bypass."""
         if request.path == "/healthz":
             return None
 
         if not _is_auth_required():
+            logger.debug("Workspace auth bypass active in non-production environment for path '{}'.", request.path)
             return None
 
         if not extract_workspace_user_email():
+            logger.warning(
+                "Blocked unauthenticated request to '{}' (missing X-Forwarded-Email / X-Forwarded-User).",
+                request.path,
+            )
             payload: dict[str, Any] = {
                 "error": "Unauthorized",
                 "detail": "Access restricted to authenticated Databricks workspace users.",

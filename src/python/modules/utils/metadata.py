@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from loguru import logger
 from pyspark.sql import types as T
 
 from src.python.modules.utils.config import RecommenderProjectConfig
@@ -79,26 +80,16 @@ def build_raw_events_schema() -> T.StructType:
     )
 
 
-def build_unity_catalog_bootstrap_ddls(
+def _build_catalog_and_schema_ddls(
     config: RecommenderProjectConfig,
     catalog_s3_location: str | None = None,
-    ingest_service_principal_id: str | None = None,
 ) -> list[str]:
-    """Build idempotent DDL statements provisioning catalog, schemas, volumes, and clustered Delta tables."""
-    ddls: list[str] = []
-
-    if catalog_s3_location:
-        ddls.append(
-            f"CREATE CATALOG IF NOT EXISTS {config.catalog} "
-            f"MANAGED LOCATION '{catalog_s3_location}' "
-            f"COMMENT 'Enterprise Real-Time E-Commerce Recommender Catalog (Project 07)'"
-        )
-    else:
-        ddls.append(
-            f"CREATE CATALOG IF NOT EXISTS {config.catalog} "
-            f"COMMENT 'Enterprise Real-Time E-Commerce Recommender Catalog (Project 07)'"
-        )
-
+    """Build catalog and schema creation DDLs for the recommender Unity Catalog namespace."""
+    managed_clause = f"MANAGED LOCATION '{catalog_s3_location}' " if catalog_s3_location else ""
+    ddls = [
+        f"CREATE CATALOG IF NOT EXISTS {config.catalog} {managed_clause}"
+        "COMMENT 'Enterprise Real-Time E-Commerce Recommender Catalog (Project 07)'"
+    ]
     schema_comments = (
         (config.bronze_schema, "Raw Zerobus gRPC and historical seed event tables"),
         (config.silver_schema, "Lakeflow cleansed events, quarantine dead-letter, and 90-day initial state seed views"),
@@ -110,137 +101,159 @@ def build_unity_catalog_bootstrap_ddls(
         (config.model_schema, "MLflow 3 Registered LGBMRanker models (@Champion / @Challenger)"),
         (config.trace_schema, "Unity Catalog OpenTelemetry trace tables for MLflow 3 governance"),
     )
-    for schema_name, comment in schema_comments:
-        ddls.append(f"CREATE SCHEMA IF NOT EXISTS {config.catalog}.{schema_name} COMMENT '{comment}'")
-
     ddls.extend(
-        [
-            (
-                f"CREATE VOLUME IF NOT EXISTS {config.table_fqn(config.gold_schema, config.product_images_volume)} "
-                "COMMENT 'Managed volume hosting 360 per-product 256x256 WebP studio thumbnails + SVG fallback'"
-            ),
-            (
-                f"CREATE VOLUME IF NOT EXISTS {config.table_fqn(config.silver_schema, config.checkpoints_volume)} "
-                "COMMENT 'Managed volume hosting RocksDB changelog checkpoints for Structured Streaming'"
-            ),
-            f"""
-            CREATE TABLE IF NOT EXISTS {config.dim_products_fqn} (
-                product_id STRING NOT NULL COMMENT 'Deterministic SKU identifier (PRD-001..PRD-360)',
-                product_name STRING NOT NULL COMMENT 'Realistic e-commerce merchandising title',
-                brand STRING NOT NULL COMMENT 'Product brand name (e.g., Velaire, Alder & Crown, ApexStride)',
-                category STRING NOT NULL COMMENT 'Top-level department',
-                subcategory STRING NOT NULL COMMENT 'Granular sub-department (20 subcategories x 18 SKUs)',
-                target_gender STRING NOT NULL COMMENT 'Target gender (FEMALE, MALE, UNISEX, KIDS_GIRL, KIDS_BOY)',
-                target_age_group STRING NOT NULL COMMENT 'Target age group (CHILD_0_12..ALL_ADULT)',
-                style_cluster STRING NOT NULL COMMENT 'Latent style archetype',
-                unit_price_usd DOUBLE NOT NULL COMMENT 'Retail unit price in USD',
-                price_category STRING NOT NULL COMMENT 'Retail price tier (BUDGET, MID_RANGE, PREMIUM, LUXURY)',
-                color_palette_hex STRING NOT NULL COMMENT 'Primary garment color hex code',
-                complementary_subcategories ARRAY<STRING> NOT NULL COMMENT 'Curated cross-sell subcategories',
-                product_description STRING NOT NULL COMMENT 'Short e-commerce merchandising description',
-                image_volume_path STRING NOT NULL COMMENT 'UC Managed Volume path to 256x256 WebP thumbnail',
-                grid_batch_id STRING NOT NULL COMMENT '3x3 Gemini contact sheet traceability slot',
-                created_at TIMESTAMP NOT NULL COMMENT 'Catalog registration timestamp'
-            )
-            USING DELTA
-            CLUSTER BY (category, subcategory, product_id)
-            COMMENT 'Conformed 360-SKU e-commerce product dimension'
-            """.strip(),
-            f"""
-            CREATE TABLE IF NOT EXISTS {config.dim_users_fqn} (
-                user_id STRING NOT NULL COMMENT 'Deterministic user identifier (USR-00001..USR-02000)',
-                gender STRING NOT NULL COMMENT 'User demographic gender',
-                age_group STRING NOT NULL COMMENT 'User age cohort',
-                persona_segment STRING NOT NULL COMMENT 'Latent shopping persona archetype',
-                budget_tier STRING NOT NULL COMMENT 'LOW, MID, or HIGH spending sensitivity',
-                budget_multiplier DOUBLE NOT NULL COMMENT 'Price sensitivity multiplier',
-                primary_subcategories ARRAY<STRING> NOT NULL COMMENT '75% primary subcategory affinities',
-                complementary_subcategories ARRAY<STRING> NOT NULL COMMENT '20% complementary cross-shop targets',
-                geo_country STRING NOT NULL COMMENT 'Primary shopper geography',
-                created_at TIMESTAMP NOT NULL COMMENT 'Synthetic user onboarding timestamp'
-            )
-            USING DELTA
-            CLUSTER BY (persona_segment, user_id)
-            COMMENT 'Conformed 2,000-user persona dimension'
-            """.strip(),
-            f"""
-            CREATE TABLE IF NOT EXISTS {config.raw_events_fqn} (
-                event_id STRING NOT NULL COMMENT 'Deterministic UUID for idempotent deduplication',
-                user_id STRING NOT NULL COMMENT 'Shopper identifier',
-                session_id STRING NOT NULL COMMENT 'Shopping session identifier',
-                product_id STRING NOT NULL COMMENT 'Interacted product SKU',
-                category STRING NOT NULL COMMENT 'Product top-level category',
-                subcategory STRING NOT NULL COMMENT 'Product subcategory',
-                event_type STRING NOT NULL COMMENT 'Validated interaction enum string',
-                search_query STRING COMMENT 'Optional search query text',
-                unit_price_usd DOUBLE NOT NULL COMMENT 'Observed unit price at event time',
-                device STRUCT<channel: STRING, geo_country: STRING, triggered_by: STRING>
-                    COMMENT 'Device and audit attribution context',
-                event_timestamp_ms BIGINT NOT NULL COMMENT 'Epoch milliseconds timestamp',
-                event_date STRING NOT NULL COMMENT 'YYYY-MM-DD date string for Liquid Clustering'
-            )
-            USING DELTA
-            CLUSTER BY (event_date, user_id)
-            COMMENT 'Bronze user interaction events populated via backfill and Zerobus gRPC Ingest'
-            """.strip(),
-            f"""
-            CREATE TABLE IF NOT EXISTS {config.quarantined_events_fqn} (
-                event_id STRING COMMENT 'Original event identifier (may be null)',
-                user_id STRING COMMENT 'Original user identifier (may be null)',
-                product_id STRING COMMENT 'Original product SKU (may be null or unknown)',
-                event_type STRING COMMENT 'Original interaction event type',
-                event_timestamp_ms BIGINT COMMENT 'Original epoch milliseconds timestamp',
-                event_date STRING COMMENT 'Event date string',
-                quarantine_reason STRING NOT NULL COMMENT 'Deterministic reason code for dead-letter routing'
-            )
-            USING DELTA
-            CLUSTER BY (event_date, quarantine_reason)
-            COMMENT 'Dead-letter quarantine table capturing invalid or unknown-SKU events rejected by Silver SDP'
-            """.strip(),
-            f"""
-            CREATE TABLE IF NOT EXISTS {config.image_embeddings_fqn} (
-                product_id STRING NOT NULL COMMENT 'Deterministic SKU identifier',
-                image_sha256 STRING NOT NULL COMMENT 'SHA-256 content hash for zero-cost incremental re-runs',
-                model_name STRING NOT NULL COMMENT 'Vision encoder model identifier',
-                embedding_dim INT NOT NULL COMMENT '1D float vector dimensionality',
-                embedding ARRAY<FLOAT> NOT NULL COMMENT 'L2-normalized 1D image feature vector',
-                embedded_at TIMESTAMP NOT NULL COMMENT 'UTC timestamp when vector was computed'
-            )
-            USING DELTA
-            CLUSTER BY (product_id)
-            COMMENT 'SHA-256 cached L2-normalized 1D product image embeddings for visual similarity and cold-start'
-            """.strip(),
-            f"""
-            CREATE TABLE IF NOT EXISTS {config.visual_similarity_fqn} (
-                anchor_product_id STRING NOT NULL COMMENT 'Source product SKU',
-                candidate_product_id STRING NOT NULL COMMENT 'Visually similar neighbor SKU',
-                visual_cosine_sim DOUBLE NOT NULL COMMENT 'L2-normalized cosine similarity in [-1.0, 1.0]',
-                visual_rank INT NOT NULL COMMENT '1-based visual neighbor rank per anchor product',
-                retrieval_engine STRING NOT NULL COMMENT 'Exact/ANN backend used (faiss_flat_ip, faiss_hnsw_ip, numpy)',
-                computed_at TIMESTAMP NOT NULL COMMENT 'UTC timestamp when similarity graph was materialized'
-            )
-            USING DELTA
-            CLUSTER BY (anchor_product_id, visual_rank)
-            COMMENT 'Top-K visual nearest neighbors feeding Feature #15 (visual_cosine_sim) and cold-start fallback'
-            """.strip(),
-        ]
+        f"CREATE SCHEMA IF NOT EXISTS {config.catalog}.{schema_name} COMMENT '{comment}'"
+        for schema_name, comment in schema_comments
     )
-
-    if ingest_service_principal_id:
-        ddls.extend(
-            [
-                f"GRANT USE CATALOG ON CATALOG {config.catalog} TO `{ingest_service_principal_id}`",
-                f"GRANT USE SCHEMA ON SCHEMA {config.catalog}.{config.bronze_schema} "
-                f"TO `{ingest_service_principal_id}`",
-                f"GRANT SELECT, MODIFY ON TABLE {config.raw_events_fqn} TO `{ingest_service_principal_id}`",
-            ]
-        )
-
     return ddls
 
 
-def build_lakebase_serving_ddls() -> list[str]:
-    """Build idempotent Lakebase Postgres DDLs for recommendations, recent events, synced dims, and indexes."""
+def _build_uc_volume_and_dimension_ddls(config: RecommenderProjectConfig) -> list[str]:
+    """Build Unity Catalog managed volume DDLs and Gold dimension table DDLs."""
+    return [
+        (
+            f"CREATE VOLUME IF NOT EXISTS {config.table_fqn(config.gold_schema, config.product_images_volume)} "
+            "COMMENT 'Managed volume hosting 360 per-product 256x256 WebP studio thumbnails + SVG fallback'"
+        ),
+        (
+            f"CREATE VOLUME IF NOT EXISTS {config.table_fqn(config.silver_schema, config.checkpoints_volume)} "
+            "COMMENT 'Managed volume hosting RocksDB changelog checkpoints for Structured Streaming'"
+        ),
+        f"""
+        CREATE TABLE IF NOT EXISTS {config.dim_products_fqn} (
+            product_id STRING NOT NULL COMMENT 'Deterministic SKU identifier (PRD-001..PRD-360)',
+            product_name STRING NOT NULL COMMENT 'Realistic e-commerce merchandising title',
+            brand STRING NOT NULL COMMENT 'Product brand name (e.g., Velaire, Alder & Crown, ApexStride)',
+            category STRING NOT NULL COMMENT 'Top-level department',
+            subcategory STRING NOT NULL COMMENT 'Granular sub-department (20 subcategories x 18 SKUs)',
+            target_gender STRING NOT NULL COMMENT 'Target gender (FEMALE, MALE, UNISEX, KIDS_GIRL, KIDS_BOY)',
+            target_age_group STRING NOT NULL COMMENT 'Target age group (CHILD_0_12..ALL_ADULT)',
+            style_cluster STRING NOT NULL COMMENT 'Latent style archetype',
+            unit_price_usd DOUBLE NOT NULL COMMENT 'Retail unit price in USD',
+            price_category STRING NOT NULL COMMENT 'Retail price tier (BUDGET, MID_RANGE, PREMIUM, LUXURY)',
+            color_palette_hex STRING NOT NULL COMMENT 'Primary garment color hex code',
+            complementary_subcategories ARRAY<STRING> NOT NULL COMMENT 'Curated cross-sell subcategories',
+            product_description STRING NOT NULL COMMENT 'Short e-commerce merchandising description',
+            image_volume_path STRING NOT NULL COMMENT 'UC Managed Volume path to 256x256 WebP thumbnail',
+            grid_batch_id STRING NOT NULL COMMENT '3x3 Gemini contact sheet traceability slot',
+            created_at TIMESTAMP NOT NULL COMMENT 'Catalog registration timestamp'
+        )
+        USING DELTA
+        CLUSTER BY (category, subcategory, product_id)
+        COMMENT 'Conformed 360-SKU e-commerce product dimension'
+        """.strip(),
+        f"""
+        CREATE TABLE IF NOT EXISTS {config.dim_users_fqn} (
+            user_id STRING NOT NULL COMMENT 'Deterministic user identifier (USR-00001..USR-02000)',
+            gender STRING NOT NULL COMMENT 'User demographic gender',
+            age_group STRING NOT NULL COMMENT 'User age cohort',
+            persona_segment STRING NOT NULL COMMENT 'Latent shopping persona archetype',
+            budget_tier STRING NOT NULL COMMENT 'LOW, MID, or HIGH spending sensitivity',
+            budget_multiplier DOUBLE NOT NULL COMMENT 'Price sensitivity multiplier',
+            primary_subcategories ARRAY<STRING> NOT NULL COMMENT '75% primary subcategory affinities',
+            complementary_subcategories ARRAY<STRING> NOT NULL COMMENT '20% complementary cross-shop targets',
+            geo_country STRING NOT NULL COMMENT 'Primary shopper geography',
+            created_at TIMESTAMP NOT NULL COMMENT 'Synthetic user onboarding timestamp'
+        )
+        USING DELTA
+        CLUSTER BY (persona_segment, user_id)
+        COMMENT 'Conformed 2,000-user persona dimension'
+        """.strip(),
+    ]
+
+
+def _build_uc_event_and_visual_table_ddls(config: RecommenderProjectConfig) -> list[str]:
+    """Build Bronze raw events and ML visual embedding/similarity Unity Catalog Delta table DDLs."""
+    return [
+        f"""
+        CREATE TABLE IF NOT EXISTS {config.raw_events_fqn} (
+            event_id STRING NOT NULL COMMENT 'Deterministic UUID for idempotent deduplication',
+            user_id STRING NOT NULL COMMENT 'Shopper identifier',
+            session_id STRING NOT NULL COMMENT 'Shopping session identifier',
+            product_id STRING NOT NULL COMMENT 'Interacted product SKU',
+            category STRING NOT NULL COMMENT 'Product top-level category',
+            subcategory STRING NOT NULL COMMENT 'Product subcategory',
+            event_type STRING NOT NULL COMMENT 'Validated interaction enum string',
+            search_query STRING COMMENT 'Optional search query text',
+            unit_price_usd DOUBLE NOT NULL COMMENT 'Observed unit price at event time',
+            device STRUCT<channel: STRING, geo_country: STRING, triggered_by: STRING>
+                COMMENT 'Device and audit attribution context',
+            event_timestamp_ms BIGINT NOT NULL COMMENT 'Epoch milliseconds timestamp',
+            event_date STRING NOT NULL COMMENT 'YYYY-MM-DD date string for Liquid Clustering'
+        )
+        USING DELTA
+        CLUSTER BY (event_date, user_id)
+        COMMENT 'Bronze user interaction events populated via backfill and Zerobus gRPC Ingest'
+        """.strip(),
+        f"""
+        CREATE TABLE IF NOT EXISTS {config.image_embeddings_fqn} (
+            product_id STRING NOT NULL COMMENT 'Deterministic SKU identifier',
+            image_sha256 STRING NOT NULL COMMENT 'SHA-256 content hash for zero-cost incremental re-runs',
+            model_name STRING NOT NULL COMMENT 'Vision encoder model identifier',
+            embedding_dim INT NOT NULL COMMENT '1D float vector dimensionality',
+            embedding ARRAY<FLOAT> NOT NULL COMMENT 'L2-normalized 1D image feature vector',
+            embedded_at TIMESTAMP NOT NULL COMMENT 'UTC timestamp when vector was computed'
+        )
+        USING DELTA
+        CLUSTER BY (product_id)
+        COMMENT 'SHA-256 cached L2-normalized 1D product image embeddings for visual similarity and cold-start'
+        """.strip(),
+        f"""
+        CREATE TABLE IF NOT EXISTS {config.visual_similarity_fqn} (
+            anchor_product_id STRING NOT NULL COMMENT 'Source product SKU',
+            candidate_product_id STRING NOT NULL COMMENT 'Visually similar neighbor SKU',
+            visual_cosine_sim DOUBLE NOT NULL COMMENT 'L2-normalized cosine similarity in [-1.0, 1.0]',
+            visual_rank INT NOT NULL COMMENT '1-based visual neighbor rank per anchor product',
+            retrieval_engine STRING NOT NULL COMMENT 'Exact/ANN backend used (faiss_flat_ip, faiss_hnsw_ip, numpy)',
+            computed_at TIMESTAMP NOT NULL COMMENT 'UTC timestamp when similarity graph was materialized'
+        )
+        USING DELTA
+        CLUSTER BY (anchor_product_id, visual_rank)
+        COMMENT 'Top-K visual nearest neighbors feeding Feature #15 (visual_cosine_sim) and cold-start fallback'
+        """.strip(),
+    ]
+
+
+def _build_zerobus_grant_ddls(config: RecommenderProjectConfig, ingest_service_principal_id: str | None) -> list[str]:
+    """Build explicit Unity Catalog privilege grants required for the Zerobus ingest Service Principal."""
+    if not ingest_service_principal_id:
+        return []
+    return [
+        f"GRANT USE CATALOG ON CATALOG {config.catalog} TO `{ingest_service_principal_id}`",
+        f"GRANT USE SCHEMA ON SCHEMA {config.catalog}.{config.bronze_schema} TO `{ingest_service_principal_id}`",
+        f"GRANT SELECT, MODIFY ON TABLE {config.raw_events_fqn} TO `{ingest_service_principal_id}`",
+    ]
+
+
+def build_unity_catalog_bootstrap_ddls(
+    config: RecommenderProjectConfig,
+    catalog_s3_location: str | None = None,
+    ingest_service_principal_id: str | None = None,
+) -> list[str]:
+    """Build idempotent DDL statements provisioning catalog, schemas, volumes, and clustered Delta tables.
+
+    Note: Silver Streaming Tables (`silver.cleaned_user_events`, `silver.quarantined_user_events`) and
+    Materialized Views (`silver.user_initial_state_seed`) are owned exclusively by the Lakeflow Spark
+    Declarative Pipeline (`lakeflow_silver_events_sdp.py`) and intentionally omitted here to prevent
+    table-type collisions between regular Delta tables and SDP Streaming Tables.
+    """
+    ddls = [
+        *_build_catalog_and_schema_ddls(config, catalog_s3_location=catalog_s3_location),
+        *_build_uc_volume_and_dimension_ddls(config),
+        *_build_uc_event_and_visual_table_ddls(config),
+        *_build_zerobus_grant_ddls(config, ingest_service_principal_id),
+    ]
+    logger.debug(
+        "Built {} Unity Catalog bootstrap DDLs for catalog '{}' (zerobus_grants={}).",
+        len(ddls),
+        config.catalog,
+        bool(ingest_service_principal_id),
+    )
+    return ddls
+
+
+def _build_lakebase_recommendation_ddls() -> list[str]:
+    """Build Lakebase Postgres DDLs for realtime recommendations, recent events, and serving indexes."""
     return [
         """
         CREATE TABLE IF NOT EXISTS public.user_realtime_recommendations (
@@ -249,8 +262,13 @@ def build_lakebase_serving_ddls() -> list[str]:
             last_trigger_event_id TEXT,
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             excluded_counts JSONB NOT NULL DEFAULT '{}'::jsonb,
-            top_10_carousel JSONB NOT NULL DEFAULT '[]'::jsonb
+            top_10_carousel JSONB NOT NULL DEFAULT '[]'::jsonb,
+            recent_events_20 JSONB NOT NULL DEFAULT '[]'::jsonb
         )
+        """.strip(),
+        """
+        ALTER TABLE public.user_realtime_recommendations
+        ADD COLUMN IF NOT EXISTS recent_events_20 JSONB NOT NULL DEFAULT '[]'::jsonb
         """.strip(),
         """
         CREATE INDEX IF NOT EXISTS idx_user_recs_updated_at
@@ -282,6 +300,12 @@ def build_lakebase_serving_ddls() -> list[str]:
         CREATE INDEX IF NOT EXISTS idx_user_recent_events_user_ts
         ON public.user_recent_events_20 (user_id, event_timestamp DESC)
         """.strip(),
+    ]
+
+
+def _build_lakebase_dimension_ddls() -> list[str]:
+    """Build Lakebase Postgres DDLs for online synced user and product dimension tables."""
+    return [
         """
         CREATE TABLE IF NOT EXISTS public.dim_users_online (
             user_id TEXT PRIMARY KEY,
@@ -308,3 +332,10 @@ def build_lakebase_serving_ddls() -> list[str]:
         )
         """.strip(),
     ]
+
+
+def build_lakebase_serving_ddls() -> list[str]:
+    """Build idempotent Lakebase Postgres DDLs for recommendations, recent events, synced dims, and indexes."""
+    ddls = [*_build_lakebase_recommendation_ddls(), *_build_lakebase_dimension_ddls()]
+    logger.debug("Built {} Lakebase Postgres serving DDLs.", len(ddls))
+    return ddls

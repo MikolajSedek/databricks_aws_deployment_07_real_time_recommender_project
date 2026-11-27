@@ -13,6 +13,8 @@ dependencies = [
     "click>=8.1.7,<9.0.0",
     "databricks-sdk>=0.40.0",
     "lightgbm>=4.5.0,<5.0.0",
+    "logbar>=0.4.16,<1.0.0",
+    "loguru>=0.7.2,<1.0.0",
     "matplotlib>=3.9.0,<4.0.0",
     "mlflow>=3.5.1,<4.0.0",
     "numpy>=1.26.0,<3.0.0",
@@ -33,6 +35,8 @@ app = [
     "databricks-sdk>=0.40.0",
     "flask>=3.0.0",
     "gunicorn>=23.0.0",
+    "logbar>=0.4.16,<1.0.0",
+    "loguru>=0.7.2,<1.0.0",
     "psycopg[binary,pool]>=3.2.0,<4.0.0",
 ]
 vision = [
@@ -52,7 +56,12 @@ dev = [
     "pydocstyle>=6.3.0",
     "pyspark>=4.0.0",
     "pytest>=8.3.0",
+    "pytest-benchmark>=5.1.0",
+    "pytest-blast-radius>=0.2.0; python_version >= '3.12'",
+    "pytest-check>=2.5.0",
     "pytest-cov>=6.0.0",
+    "pytest-deadfixtures>=2.2.1",
+    "pytest-instafail>=0.5.0",
     "pytest-mock>=3.14.0",
     "pytest-xdist>=3.6.0",
     "ruff>=0.9.0",
@@ -60,11 +69,11 @@ dev = [
 ]
 
 [project.scripts]
-bootstrap-catalog-and-backfill = "src.python.pipelines.bootstrap_catalog_and_backfill:main"
-compute-visual-embeddings = "src.python.pipelines.compute_visual_embeddings:main"
-train-similarity-and-ranker = "src.python.pipelines.train_similarity_and_ranker:main"
-run-realtime-carousel-stream = "src.python.pipelines.run_realtime_carousel_stream:main"
-run-zerobus-traffic-producer = "src.python.pipelines.run_zerobus_traffic_producer:main"
+bootstrap_catalog_and_backfill = "src.python.pipelines.bootstrap_catalog_and_backfill:entrypoint"
+compute_visual_embeddings = "src.python.pipelines.compute_visual_embeddings:entrypoint"
+train_similarity_and_ranker = "src.python.pipelines.train_similarity_and_ranker:entrypoint"
+run_realtime_carousel_stream = "src.python.pipelines.run_realtime_carousel_stream:entrypoint"
+run_zerobus_traffic_producer = "src.python.pipelines.run_zerobus_traffic_producer:entrypoint"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src"]
@@ -88,10 +97,25 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra --strict-markers"
+addopts = "-ra --strict-markers --benchmark-disable"
 markers = [
     "mlflow: tests exercising MLflow 3 tracking, tracing, TreeSHAP, and model registry",
+    "benchmark: performance latency benchmarks for real-time hot paths (opt-in via --benchmark-enable)",
 ]
+# pytest-blast-radius (Python 3.12+ local change-aware test selection via `pytest --blast-radius`)
+blast_radius_full_run = [
+    "databricks.yml",
+    "src/apps/recommender_webui/app.yaml",
+    "src/apps/recommender_webui/requirements.txt",
+]
+blast_radius_also_run = [
+    # Subprocess import isolation test in test_auth_and_backend.py is not traced by sys.monitoring
+    "src/apps/recommender_webui/*.py: tests/apps/recommender_webui/test_auth_and_backend.py",
+]
+blast_radius_serial_below = 40
+blast_radius_prioritise = true
+blast_radius_reuse_failures = true
+blast_radius_keep_coverage = false
 
 [tool.coverage.run]
 branch = true

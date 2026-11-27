@@ -1,15 +1,17 @@
-"""Unit and PySpark tests for Lakeflow SDP queries, quarantine, bootstrap safety, streaming listener, and CLIs."""
+"""Unit and PySpark tests for Lakeflow SDP queries, quarantine, bootstrap safety, native sink stream, and CLIs."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import types as T
 from pytest_mock import MockerFixture
 
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog
@@ -169,6 +171,145 @@ def test_lakeflow_silver_dedup_quarantine_and_initial_state_seed_queries(
     assert recent_events[0]["price_category"] in PRICE_CATEGORIES
     assert recent_events[0]["target_gender"]
     assert recent_events[0]["target_age_group"]
+
+
+def test_build_enriched_event_stream_derives_event_timestamp_and_projects_merchandising_fields(
+    spark: SparkSession,
+    sample_silver_inputs: tuple[DataFrame, DataFrame],
+) -> None:
+    """Verify build_enriched_event_stream derives event_timestamp from event_timestamp_ms and joins product fields."""
+    raw_df, dim_products_df = sample_silver_inputs
+    p2p_schema = T.StructType(
+        [
+            T.StructField("anchor_product_id", T.StringType(), nullable=False),
+            T.StructField("top_30_candidates", T.StringType(), nullable=True),
+        ]
+    )
+    p2p_df = spark.createDataFrame([("PRD-001", "[]")], schema=p2p_schema)
+
+    enriched = run_realtime_carousel_stream.build_enriched_event_stream(raw_df, dim_products_df, p2p_df)
+    expected_cols = {
+        "event_id",
+        "user_id",
+        "product_id",
+        "product_name",
+        "brand",
+        "product_description",
+        "category",
+        "subcategory",
+        "target_gender",
+        "target_age_group",
+        "unit_price_usd",
+        "price_category",
+        "image_volume_path",
+        "event_type",
+        "event_points",
+        "event_timestamp_ms",
+        "event_timestamp",
+        "top_30_candidates",
+    }
+    assert set(enriched.columns) == expected_cols
+    rows = [r.asDict() for r in enriched.filter("event_id = 'evt-buy'").collect()]
+    assert len(rows) == 1
+    assert rows[0]["event_timestamp"] is not None
+    assert rows[0]["event_points"] == 100.0
+    assert rows[0]["brand"]
+    assert rows[0]["product_name"] != "PRD-002"
+
+
+def test_launch_realtime_carousel_stream_configures_native_lakebase_sink(mocker: MockerFixture) -> None:
+    """Verify launch_realtime_carousel_stream uses native format('postgresql') sink with documented options."""
+    fake_spark = mocker.MagicMock()
+    fake_spark.read.table.return_value.collect.return_value = []
+
+    fake_writer = mocker.MagicMock()
+    fake_writer.format.return_value = fake_writer
+    fake_writer.queryName.return_value = fake_writer
+    fake_writer.outputMode.return_value = fake_writer
+    fake_writer.option.return_value = fake_writer
+    fake_writer.trigger.return_value = fake_writer
+    fake_query = mocker.MagicMock(name="StreamingQuery")
+    fake_writer.start.return_value = fake_query
+
+    fake_projected_df = mocker.MagicMock()
+    fake_projected_df.writeStream = fake_writer
+
+    mocker.patch(
+        "src.python.pipelines.run_realtime_carousel_stream.build_enriched_event_stream",
+        return_value=mocker.MagicMock(),
+    )
+    mocker.patch(
+        "src.python.pipelines.run_realtime_carousel_stream.apply_user_recommender_stateful_transform",
+        return_value=mocker.MagicMock(),
+    )
+    mocker.patch(
+        "src.python.pipelines.run_realtime_carousel_stream.project_carousel_stream_for_lakebase_sink",
+        return_value=fake_projected_df,
+    )
+
+    config = RecommenderProjectConfig(catalog="recommender_dev")
+    result = run_realtime_carousel_stream.launch_realtime_carousel_stream(
+        spark=fake_spark,
+        config=config,
+        lakebase_endpoint_ref="recommender-oltp-dev.production.primary",
+        lakebase_database="databricks_postgres",
+        sink_mode="native",
+        sink_batch_size=500,
+        sink_batch_interval="100 milliseconds",
+        trigger_seconds=2,
+    )
+
+    assert result is fake_query
+    fake_writer.format.assert_called_once_with("postgresql")
+    fake_writer.outputMode.assert_called_once_with("update")
+    option_map = {call.args[0]: call.args[1] for call in fake_writer.option.call_args_list}
+    assert option_map["endpoint"] == "recommender-oltp-dev.production.primary"
+    assert option_map["database"] == "databricks_postgres"
+    assert option_map["dbtable"] == "public.user_realtime_recommendations"
+    assert option_map["upsertkey"] == "user_id"
+    assert option_map["batchsize"] == "500"
+    assert option_map["batchinterval"] == "100 milliseconds"
+    assert option_map["checkpointLocation"].endswith("/realtime_carousel_v2_native")
+
+
+def test_sync_product_thumbnails_to_volume_copies_studio_assets(tmp_path: Path) -> None:
+    """Verify DAB-synced studio WebP thumbnails copy directly into the target UC Volume directory."""
+    src_dir = tmp_path / "sliced_thumbnails"
+    dst_dir = tmp_path / "volume_images"
+    src_dir.mkdir()
+    (src_dir / "PRD-001.webp").write_bytes(b"RIFF-webp-1")
+    (src_dir / "PRD-002.webp").write_bytes(b"RIFF-webp-2")
+    (src_dir / "README.txt").write_text("ignore me", encoding="utf-8")
+
+    sample_products = [
+        {
+            "product_id": "PRD-001",
+            "product_name": "Boot One",
+            "brand": "Velaire",
+            "category": "Women_Footwear",
+            "subcategory": "Women_Boots",
+            "unit_price_usd": 170.0,
+        },
+        {
+            "product_id": "PRD-002",
+            "product_name": "Boot Two",
+            "brand": "Velaire",
+            "category": "Women_Footwear",
+            "subcategory": "Women_Boots",
+            "unit_price_usd": 190.0,
+        },
+    ]
+    copied_studio, fallback_written = bootstrap_catalog_and_backfill._sync_product_thumbnails_to_volume(
+        products=sample_products,
+        volume_dir=dst_dir,
+        sliced_thumbnails_dir=src_dir,
+    )
+    assert copied_studio == 2
+    assert fallback_written == 0
+    assert (dst_dir / "PRD-001.webp").read_bytes() == b"RIFF-webp-1"
+    assert (dst_dir / "PRD-002.webp").read_bytes() == b"RIFF-webp-2"
+    assert (dst_dir / "PRD-001.svg").is_file()
+    assert not (dst_dir / "README.txt").exists()
 
 
 def test_bootstrap_refuses_destructive_overwrite_on_non_empty_raw_events(

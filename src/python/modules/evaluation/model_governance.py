@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import mlflow
 import numpy as np
+from loguru import logger
 from mlflow.exceptions import MlflowException
 from mlflow.tracking import MlflowClient
 from pydantic.dataclasses import dataclass
@@ -91,10 +92,98 @@ def compute_map_at_k(
 
 def _score_model_uri(model_uri: str, features_df: Any) -> np.ndarray:
     """Load an MLflow PyFunc model by URI and return 1D float prediction scores."""
+    logger.debug("Loading MLflow PyFunc model '{}' to score {} rows.", model_uri, len(features_df))
     loaded = mlflow.pyfunc.load_model(model_uri)
     raw_preds = loaded.predict(features_df)
     arr = raw_preds.to_numpy(dtype=float) if hasattr(raw_preds, "to_numpy") else np.asarray(raw_preds, dtype=float)
     return np.asarray(arr, dtype=float).reshape(-1)
+
+
+def _evaluate_incumbent_champion(
+    mlflow_client: MlflowClient,
+    model_name_fqn: str,
+    candidate_version: str,
+    test_fold: RankingFoldDataset,
+    y_test: np.ndarray,
+) -> tuple[str | None, float | None]:
+    """Fetch and evaluate the current `@Champion` version on the same holdout fold, if one exists."""
+    try:
+        champion_mv = mlflow_client.get_model_version_by_alias(model_name_fqn, "Champion")
+    except MlflowException:
+        logger.info(
+            "No existing @Champion alias found for '{}'; candidate competes against min gate only.", model_name_fqn
+        )
+        return None, None
+
+    champion_version = str(champion_mv.version)
+    if champion_version == str(candidate_version):
+        return champion_version, None
+
+    champion_scores = _score_model_uri(f"models:/{model_name_fqn}@Champion", test_fold.features_df)
+    champion_ndcg = compute_ndcg_at_k(y_test, champion_scores, test_fold.group_sizes, k=10)
+    logger.info(
+        "Evaluated existing @Champion '{}' v{}: holdout NDCG@10={:.4f}.",
+        model_name_fqn,
+        champion_version,
+        champion_ndcg,
+    )
+    return champion_version, champion_ndcg
+
+
+def _assign_challenger_decision(
+    mlflow_client: MlflowClient,
+    model_name_fqn: str,
+    candidate_version: str,
+    *,
+    candidate_ndcg: float,
+    candidate_map: float,
+    champion_ndcg: float | None,
+    reason: str,
+    is_gate_rejection: bool,
+) -> GovernanceDecision:
+    """Assign `@Challenger` alias to a non-promoted candidate and construct its `GovernanceDecision`."""
+    mlflow_client.set_registered_model_alias(model_name_fqn, "Challenger", str(candidate_version))
+    if is_gate_rejection:
+        logger.warning("Governance gate rejected promotion for '{}': {}", model_name_fqn, reason)
+    else:
+        logger.info("Governance gate retained incumbent @Champion for '{}': {}", model_name_fqn, reason)
+    return GovernanceDecision(
+        promoted_alias="Challenger",
+        candidate_ndcg_at_10=candidate_ndcg,
+        candidate_map_at_10=candidate_map,
+        champion_ndcg_at_10=champion_ndcg,
+        reason=reason,
+    )
+
+
+def _promote_candidate_to_champion(
+    mlflow_client: MlflowClient,
+    model_name_fqn: str,
+    candidate_version: str,
+    *,
+    champion_version: str | None,
+    candidate_ndcg: float,
+    candidate_map: float,
+    champion_ndcg: float | None,
+) -> GovernanceDecision:
+    """Promote candidate version to `@Champion` and archive any prior champion as `@PreviousChampion`."""
+    if champion_version is not None and champion_version != str(candidate_version):
+        mlflow_client.set_registered_model_alias(model_name_fqn, "PreviousChampion", champion_version)
+        logger.info("Moved prior @Champion '{}' v{} -> @PreviousChampion.", model_name_fqn, champion_version)
+
+    mlflow_client.set_registered_model_alias(model_name_fqn, "Champion", str(candidate_version))
+    reason = (
+        f"Promoted v{candidate_version} to @Champion (NDCG@10={candidate_ndcg:.4f}, "
+        f"MAP@10={candidate_map:.4f}, prev_champion_ndcg={champion_ndcg})."
+    )
+    logger.info("Governance promotion succeeded for '{}': {}", model_name_fqn, reason)
+    return GovernanceDecision(
+        promoted_alias="Champion",
+        candidate_ndcg_at_10=candidate_ndcg,
+        candidate_map_at_10=candidate_map,
+        champion_ndcg_at_10=champion_ndcg,
+        reason=reason,
+    )
 
 
 @mlflow.trace(name="evaluate_and_promote_ranker")
@@ -110,61 +199,59 @@ def evaluate_and_promote_ranker(
     mlflow_client = client or MlflowClient()
     y_test = test_fold.labels.to_numpy(dtype=float)
 
-    candidate_uri = f"models:/{model_name_fqn}/{candidate_version}"
-    candidate_scores = _score_model_uri(candidate_uri, test_fold.features_df)
+    candidate_scores = _score_model_uri(f"models:/{model_name_fqn}/{candidate_version}", test_fold.features_df)
     candidate_ndcg = compute_ndcg_at_k(y_test, candidate_scores, test_fold.group_sizes, k=10)
     candidate_map = compute_map_at_k(y_test, candidate_scores, test_fold.group_sizes, k=10)
-
-    champion_version: str | None = None
-    champion_ndcg: float | None = None
-    try:
-        champion_mv = mlflow_client.get_model_version_by_alias(model_name_fqn, "Champion")
-        champion_version = str(champion_mv.version)
-        if champion_version != str(candidate_version):
-            champion_uri = f"models:/{model_name_fqn}@Champion"
-            champ_scores = _score_model_uri(champion_uri, test_fold.features_df)
-            champion_ndcg = compute_ndcg_at_k(y_test, champ_scores, test_fold.group_sizes, k=10)
-    except MlflowException:
-        champion_version = None
-        champion_ndcg = None
+    logger.info(
+        "Evaluated candidate '{}' v{}: holdout NDCG@10={:.4f}, MAP@10={:.4f} (groups={}).",
+        model_name_fqn,
+        candidate_version,
+        candidate_ndcg,
+        candidate_map,
+        len(test_fold.group_sizes),
+    )
+    champion_version, champion_ndcg = _evaluate_incumbent_champion(
+        mlflow_client, model_name_fqn, candidate_version, test_fold, y_test
+    )
 
     if candidate_ndcg < min_ndcg_threshold:
-        mlflow_client.set_registered_model_alias(model_name_fqn, "Challenger", str(candidate_version))
-        return GovernanceDecision(
-            promoted_alias="Challenger",
-            candidate_ndcg_at_10=candidate_ndcg,
-            candidate_map_at_10=candidate_map,
-            champion_ndcg_at_10=champion_ndcg,
-            reason=(
-                f"Candidate v{candidate_version} NDCG@10={candidate_ndcg:.4f} below minimum gate "
-                f"{min_ndcg_threshold:.4f}; assigned @Challenger."
-            ),
+        reason = (
+            f"Candidate v{candidate_version} NDCG@10={candidate_ndcg:.4f} below minimum gate "
+            f"{min_ndcg_threshold:.4f}; assigned @Challenger."
+        )
+        return _assign_challenger_decision(
+            mlflow_client,
+            model_name_fqn,
+            candidate_version,
+            candidate_ndcg=candidate_ndcg,
+            candidate_map=candidate_map,
+            champion_ndcg=champion_ndcg,
+            reason=reason,
+            is_gate_rejection=True,
         )
 
     if champion_ndcg is not None and candidate_ndcg < (champion_ndcg + min_ndcg_delta):
-        mlflow_client.set_registered_model_alias(model_name_fqn, "Challenger", str(candidate_version))
-        return GovernanceDecision(
-            promoted_alias="Challenger",
-            candidate_ndcg_at_10=candidate_ndcg,
-            candidate_map_at_10=candidate_map,
-            champion_ndcg_at_10=champion_ndcg,
-            reason=(
-                f"Candidate v{candidate_version} NDCG@10={candidate_ndcg:.4f} did not beat "
-                f"@Champion v{champion_version} ({champion_ndcg:.4f}) by +{min_ndcg_delta:.4f}; assigned @Challenger."
-            ),
+        reason = (
+            f"Candidate v{candidate_version} NDCG@10={candidate_ndcg:.4f} did not beat "
+            f"@Champion v{champion_version} ({champion_ndcg:.4f}) by +{min_ndcg_delta:.4f}; assigned @Challenger."
+        )
+        return _assign_challenger_decision(
+            mlflow_client,
+            model_name_fqn,
+            candidate_version,
+            candidate_ndcg=candidate_ndcg,
+            candidate_map=candidate_map,
+            champion_ndcg=champion_ndcg,
+            reason=reason,
+            is_gate_rejection=False,
         )
 
-    if champion_version is not None and champion_version != str(candidate_version):
-        mlflow_client.set_registered_model_alias(model_name_fqn, "PreviousChampion", champion_version)
-
-    mlflow_client.set_registered_model_alias(model_name_fqn, "Champion", str(candidate_version))
-    return GovernanceDecision(
-        promoted_alias="Champion",
-        candidate_ndcg_at_10=candidate_ndcg,
-        candidate_map_at_10=candidate_map,
-        champion_ndcg_at_10=champion_ndcg,
-        reason=(
-            f"Promoted v{candidate_version} to @Champion (NDCG@10={candidate_ndcg:.4f}, "
-            f"MAP@10={candidate_map:.4f}, prev_champion_ndcg={champion_ndcg})."
-        ),
+    return _promote_candidate_to_champion(
+        mlflow_client,
+        model_name_fqn,
+        candidate_version,
+        champion_version=champion_version,
+        candidate_ndcg=candidate_ndcg,
+        candidate_map=candidate_map,
+        champion_ndcg=champion_ndcg,
     )

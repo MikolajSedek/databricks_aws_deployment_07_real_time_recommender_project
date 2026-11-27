@@ -101,7 +101,7 @@ def test_event_point_weights_monotonic_contract(event_type: str, expected_points
 def test_build_unity_catalog_bootstrap_ddls_includes_product_properties_and_zerobus_grants(
     default_config: RecommenderProjectConfig,
 ) -> None:
-    """Verify UC DDLs include S3 MANAGED LOCATION, all 5 product properties, visual tables, and Zerobus grants."""
+    """Verify UC DDLs include S3 MANAGED LOCATION, product properties, visual tables, grants, and skip SDP tables."""
     ddls = build_unity_catalog_bootstrap_ddls(
         config=default_config,
         catalog_s3_location="s3://example-bucket/unity-catalog/recommender_dev",
@@ -121,13 +121,18 @@ def test_build_unity_catalog_bootstrap_ddls_includes_product_properties_and_zero
     assert "CREATE TABLE IF NOT EXISTS recommender_dev.ml_features.product_visual_similarity" in joined
     assert "CLUSTER BY (anchor_product_id, visual_rank)" in joined
     assert "GRANT SELECT, MODIFY ON TABLE recommender_dev.bronze.raw_user_events TO `sp-ingest-app-id`" in joined
+    # Lakeflow SDP owns silver.quarantined_user_events; bootstrap must not pre-create it as a plain Delta table
+    assert "quarantined_user_events" not in joined
 
 
 def test_build_lakebase_serving_ddls_creates_normalized_tables_with_product_properties() -> None:
-    """Verify Lakebase Postgres DDLs create both serving tables, product property columns, and live feed index."""
+    """Verify Lakebase Postgres DDLs create serving tables, recent_events_20 JSONB column, and live feed index."""
     ddls = build_lakebase_serving_ddls()
     joined = "\n".join(ddls)
     assert "CREATE TABLE IF NOT EXISTS public.user_realtime_recommendations" in joined
+    assert "recent_events_20 JSONB NOT NULL DEFAULT '[]'::jsonb" in joined
+    assert "ALTER TABLE public.user_realtime_recommendations" in joined
+    assert "ADD COLUMN IF NOT EXISTS recent_events_20 JSONB NOT NULL DEFAULT '[]'::jsonb" in joined
     assert "idx_user_recs_updated_at" in joined
     assert "updated_at DESC" in joined
     assert "CREATE TABLE IF NOT EXISTS public.user_recent_events_20" in joined

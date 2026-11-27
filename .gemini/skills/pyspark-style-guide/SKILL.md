@@ -3,7 +3,7 @@ name: pyspark-style-guide
 description: "Authoritative skill and coding standards for writing idiomatic, performant, and testable PySpark code on Databricks Lakehouse, combining the Palantir PySpark Style Guide and Mikołaj Sędek's Lakehouse PySpark engineering principles."
 compatibility: "PySpark (>= 3.4, >= 4.0), Databricks Runtime (>= 15.4 LTS, >= 16.x)"
 metadata:
-  version: "2.1.0"
+  version: "2.2.0"
 category: Data Engineering
 tags:
   - pyspark
@@ -14,7 +14,7 @@ tags:
   - catalyst-optimizer
 ---
 
-# PySpark Lakehouse Style Guide (v2.1)
+# PySpark Lakehouse Style Guide (v2.2)
 
 This skill is the authoritative engineering reference for authoring, reviewing, and refactoring PySpark code on the Databricks Lakehouse. It synthesizes the complete **Palantir Foundry PySpark Style Guide** (`https://www.palantir.com/docs/foundry/transforms-python-spark/pyspark-style-guide`) and **Mikołaj Sędek's Functional PySpark Architecture** (*"How to write really good PySpark code"*, `https://medium.com/@mikoajsdek/how-to-write-really-good-pyspark-code-ca2e8781952d`).
 
@@ -48,10 +48,11 @@ This skill is the authoritative engineering reference for authoring, reviewing, 
 9. **Zero Driver-Side Collects or Python UDFs in ETL**:
    - Never call `.collect()`, `.first()`, `.head()`, `.take()`, or `.show()` inside pipeline transformations.
    - Avoid Python UDFs in favor of native `pyspark.sql.functions` and Higher-Order Functions (`F.transform`, `F.filter`, `F.aggregate`).
-10. **Strict File & Function Size Limits**:
-     - Keep files under **250 lines** and individual functions under **70 lines** (ideally 15–35 lines). Cyclomatic complexity must remain < 10.
-     - Decompose complex functions into composable steps via `.transform()`. Avoid multi-level nested loops.
-     - Avoid magic numbers and strings; parameterize all thresholds, weights, and multipliers with defaults and comments.
+10. **Strict File, Function Size & Complexity Limits (Mechanically Enforced)**:
+     - Keep files under **250 lines** and every function **≤ 70 physical lines** (target **15–35 lines**), **≤ 50 statements** (`PLR0915`), **McCabe cyclomatic complexity < 10** (`C901`, `max-complexity = 9`), **≤ 9 branches** (`PLR0912`), **≤ 6 returns** (`PLR0911`), **control-flow nesting depth ≤ 3** (`elif`-aware), and **loop nesting depth ≤ 2**.
+     - Keep pipeline entrypoints/orchestrators thin (20–35 lines), delegating multi-step DataFrame work to composable Tier-1 (`Column -> Column`) and Tier-2 (`DataFrame -> DataFrame`) steps via `.transform()`. Flatten conditionals with guard clauses and replace long `if/elif` chains with dispatch maps or `F.create_map`.
+     - Avoid magic numbers and strings; parameterize all thresholds, weights, and multipliers with defaults and comments, bundling cohesive config parameters into frozen Pydantic dataclasses.
+     - Enforced in pre-commit and CI by `ruff check` (`C901`, `PLR0911`, `PLR0912`, `PLR0915`) and `scripts/check_function_complexity.py`.
 
 ---
 
@@ -272,4 +273,4 @@ Before approving any PySpark module, verify:
 - [ ] **`Column`-level helper functions**: Are reusable calculations written as `Column -> Column` functions rather than `DataFrame -> DataFrame` wrappers?
 - [ ] **Named boolean predicates**: Are complex `.filter()` and `F.when()` expressions factored into named `Column` variables?
 - [ ] **Explicit `how=` on all `.join()` calls**: Are all joins using explicit `how="inner"` or `how="left"`, with zero right joins?
-- [ ] **File & function size limits**: Is every file $< 250$ lines and every function $< 70$ lines?
+- [ ] **File, function size & complexity limits**: Is every file $< 250$ lines and every function $\le 70$ lines, $\le 50$ statements, $\text{CC} < 10$, nesting depth $\le 3$, and loop depth $\le 2$ (verified by `ruff check` + `scripts/check_function_complexity.py`)?

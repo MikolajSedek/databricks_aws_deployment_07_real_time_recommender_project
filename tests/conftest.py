@@ -12,6 +12,7 @@ from typing import Any
 
 import mlflow
 import pytest
+from loguru import logger as loguru_logger
 from mlflow.exceptions import MlflowException
 from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST
 from mlflow.tracking import MlflowClient
@@ -28,13 +29,35 @@ os.environ["PYSPARK_PYTHON"] = sys.executable
 os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
 
 
+def _resolve_loadgroup_nodeid(item: pytest.Item) -> str:
+    """Resolve the target `loadgroup` nodeid for a collected pytest item.
+
+    Preserves explicit `@pytest.mark.xdist_group(...)` suffixes, pins Spark-backed tests
+    to a single `@spark` group (one JVM across workers) and MLflow-backed tests to `@mlflow`
+    (one pre-migrated SQLite template DB), and leaves all other fast unit tests ungrouped so
+    `LoadGroupScheduling` distributes them across the remaining xdist workers.
+    """
+    raw_nodeid = str(getattr(item, "_nodeid", item.nodeid))
+    has_group_suffix = raw_nodeid.rfind("@") > raw_nodeid.rfind("]")
+    if has_group_suffix:
+        return raw_nodeid
+
+    fixturenames = set(getattr(item, "fixturenames", ()))
+    if "spark" in fixturenames:
+        return f"{item.nodeid}@spark"
+    if "mlflow_tracking_uri" in fixturenames:
+        return f"{item.nodeid}@mlflow"
+    return item.nodeid
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Group ungrouped non-Spark tests under `@non_spark` and bridge pytest 9.2 `Node._id` for xdist `loadgroup`.
+    """Auto-group Spark and MLflow tests for `--dist=loadgroup` and bridge pytest 9.2 `Node._id`.
 
     In pytest >= 9.2, `Node.nodeid` reads `Node._id` instead of `Node._nodeid`, whereas pytest-xdist 3.8
     mutates `item._nodeid` when applying `--dist=loadgroup`. Synchronizing `item._id` ensures `@<group>`
-    suffixes are preserved for `LoadGroupScheduling` so Spark JVMs stay strictly bounded to their groups.
+    suffixes are preserved for `LoadGroupScheduling` so Spark JVMs and MLflow template DBs stay strictly
+    bounded to their dedicated groups while fast unit tests fan out across remaining workers.
     """
     if not config.getoption("loadgroup", False):
         return
@@ -48,9 +71,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         coerce_fn = None
 
     for item in items:
-        raw_nodeid = str(getattr(item, "_nodeid", item.nodeid))
-        has_group_suffix = raw_nodeid.rfind("@") > raw_nodeid.rfind("]")
-        target_nodeid = raw_nodeid if has_group_suffix else f"{item.nodeid}@non_spark"
+        target_nodeid = _resolve_loadgroup_nodeid(item)
         if target_nodeid != item.nodeid:
             item._nodeid = target_nodeid  # type: ignore[attr-defined]
             if coerce_fn is not None and hasattr(item, "_id"):
@@ -68,6 +89,22 @@ def _isolate_mlflow_tracing_by_default(request: pytest.FixtureRequest) -> Genera
     if "mlflow_tracking_uri" not in request.fixturenames:
         mlflow.tracing.disable()
     yield
+
+
+@pytest.fixture()
+def caplog(caplog: pytest.LogCaptureFixture) -> Generator[pytest.LogCaptureFixture, None, None]:
+    """Forward Loguru records into pytest's caplog handler so caplog assertions capture structured logs."""
+    handler_id = loguru_logger.add(
+        caplog.handler,
+        level=0,
+        format="{message}",
+        filter=lambda record: record["level"].no >= caplog.handler.level,
+        enqueue=False,
+    )
+    try:
+        yield caplog
+    finally:
+        loguru_logger.remove(handler_id)
 
 
 @pytest.fixture(scope="session")

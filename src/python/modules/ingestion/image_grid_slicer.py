@@ -6,10 +6,14 @@ import json
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
 from PIL import Image, ImageChops, ImageDraw
 from pydantic.dataclasses import dataclass
 
 from src.python.modules.ingestion.catalog_generator import render_fallback_product_svg
+from src.python.modules.utils.progress import iter_with_progress
+
+_RAW_GRID_EXTENSIONS: tuple[str, ...] = (".png", ".webp", ".jpg", ".jpeg")
 
 
 @dataclass(frozen=True)
@@ -28,7 +32,6 @@ def _center_tile_on_white_canvas(tile: Image.Image, tile_size: int) -> Image.Ima
     rgb_tile = tile.convert("RGB")
     white_bg = Image.new("RGB", rgb_tile.size, (255, 255, 255))
     diff = ImageChops.difference(rgb_tile, white_bg).convert("L")
-    # Threshold out faint compression noise (<14) while preserving subtle shadows and subject edges
     mask = diff.point(lambda px: 255 if px > 14 else 0)
     bbox = mask.getbbox()
     cropped = rgb_tile.crop(bbox) if bbox else rgb_tile
@@ -175,6 +178,47 @@ def render_fallback_product_webp(
     return output_path
 
 
+def _find_raw_grid_file(raw_grids_dir: Path, sheet_name: str) -> Path | None:
+    """Return the first matching raw contact-sheet image file for `sheet_name`, if present."""
+    return next(
+        (
+            raw_grids_dir / f"{sheet_name}{ext}"
+            for ext in _RAW_GRID_EXTENSIONS
+            if (raw_grids_dir / f"{sheet_name}{ext}").exists()
+        ),
+        None,
+    )
+
+
+def _unlink_stale_svg_fallbacks(output_dir: Path, product_ids: list[str]) -> None:
+    """Remove superseded SVG fallback cards once studio WebP thumbnails have been sliced."""
+    for pid in product_ids:
+        stale_svg = output_dir / f"{pid}.svg"
+        if stale_svg.is_file():
+            stale_svg.unlink()
+
+
+def _render_grid_fallback_cards(
+    product_ids: list[str],
+    products_by_id: dict[str, dict[str, Any]],
+    output_dir: Path,
+    *,
+    tile_size: int,
+    write_svg_fallback: bool,
+) -> tuple[int, int]:
+    """Render WebP and optional SVG studio fallback cards for products lacking a raw grid sheet."""
+    webp_written = 0
+    svg_written = 0
+    for pid in product_ids:
+        product = products_by_id[pid]
+        render_fallback_product_webp(product, output_dir / f"{pid}.webp", tile_size=tile_size)
+        webp_written += 1
+        if write_svg_fallback:
+            (output_dir / f"{pid}.svg").write_text(render_fallback_product_svg(product), encoding="utf-8")
+            svg_written += 1
+    return webp_written, svg_written
+
+
 def process_catalog_grids_and_fallbacks(
     manifest_path: Path,
     raw_grids_dir: Path,
@@ -188,23 +232,24 @@ def process_catalog_grids_and_fallbacks(
     products_by_id = {p["product_id"]: p for p in manifest["products"]}
     grids: list[dict[str, Any]] = manifest["grids"]
 
+    logger.info(
+        "Processing {} catalog grids ({} products) from '{}' -> '{}' (tile_size={}px).",
+        len(grids),
+        len(products_by_id),
+        raw_grids_dir,
+        output_dir,
+        tile_size,
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     grids_sliced = 0
     webp_from_grids = 0
     webp_fallback_cards = 0
     svg_fallback_cards = 0
 
-    for grid in grids:
+    for grid in iter_with_progress(grids, desc="Slicing catalog grids", unit="grid"):
         sheet_name = str(grid["grid_sheet_name"])
         product_ids = list(grid["product_ids"])
-        candidate_file = next(
-            (
-                raw_grids_dir / f"{sheet_name}{ext}"
-                for ext in (".png", ".webp", ".jpg", ".jpeg")
-                if (raw_grids_dir / f"{sheet_name}{ext}").exists()
-            ),
-            None,
-        )
+        candidate_file = _find_raw_grid_file(raw_grids_dir, sheet_name)
 
         if candidate_file is not None:
             slice_grid_image_to_webp(
@@ -214,25 +259,29 @@ def process_catalog_grids_and_fallbacks(
                 tile_size=tile_size,
                 inset_margin_ratio=inset_margin_ratio,
             )
+            _unlink_stale_svg_fallbacks(output_dir, product_ids)
             grids_sliced += 1
             webp_from_grids += len(product_ids)
-            for pid in product_ids:
-                stale_svg = output_dir / f"{pid}.svg"
-                if stale_svg.is_file():
-                    stale_svg.unlink()
         else:
-            for pid in product_ids:
-                product = products_by_id[pid]
-                render_fallback_product_webp(product, output_dir / f"{pid}.webp", tile_size=tile_size)
-                webp_fallback_cards += 1
-                if write_svg_fallback:
-                    (output_dir / f"{pid}.svg").write_text(render_fallback_product_svg(product), encoding="utf-8")
-                    svg_fallback_cards += 1
+            logger.debug("Raw grid '{}' not found in '{}'; rendering studio fallback cards.", sheet_name, raw_grids_dir)
+            webp_delta, svg_delta = _render_grid_fallback_cards(
+                product_ids, products_by_id, output_dir, tile_size=tile_size, write_svg_fallback=write_svg_fallback
+            )
+            webp_fallback_cards += webp_delta
+            svg_fallback_cards += svg_delta
 
-    return GridSliceSummary(
+    summary = GridSliceSummary(
         grids_sliced=grids_sliced,
         webp_from_grids=webp_from_grids,
         webp_fallback_cards=webp_fallback_cards,
         svg_fallback_cards=svg_fallback_cards,
         total_products=len(products_by_id),
     )
+    logger.info(
+        "Completed grid slicing: grids_sliced={}, webp_from_grids={}, fallback_webp={}, fallback_svg={}.",
+        summary.grids_sliced,
+        summary.webp_from_grids,
+        summary.webp_fallback_cards,
+        summary.svg_fallback_cards,
+    )
+    return summary

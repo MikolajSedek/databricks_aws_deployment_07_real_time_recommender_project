@@ -54,6 +54,9 @@ This skill provides authoritative patterns, architectural best practices, and re
    - Stateful and Real-Time Mode streaming queries require **fixed-size clusters** (disable cluster autoscaling) to prevent executor churn and state-store partition reassignment stalls.
    - Always enable RocksDB State Store (with asynchronous checkpointing where applicable):
      `spark.conf.set("spark.sql.streaming.stateStore.providerClass", "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider")`
+8. **Keep Streaming Processors, `foreachBatch` Sinks & Wiring Functions Small & Modular**:
+   - Keep `StatefulProcessor.handleInputRows`, `foreachBatch` writers, and stream-wiring orchestrators **≤ 70 physical lines** (target **15–35 lines**), **≤ 50 statements**, **McCabe CC < 10**, **nesting depth ≤ 3**, and **loop depth ≤ 2** (enforced by `ruff check` + `scripts/check_function_complexity.py`).
+   - Extract payload decoding, state mutation, candidate scoring, guard clauses, and idempotent batch upserts into pure, unit-testable helper functions.
 
 ---
 

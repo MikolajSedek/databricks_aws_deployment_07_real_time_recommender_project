@@ -1195,6 +1195,8 @@ dependencies = [
     { name = "click" },
     { name = "databricks-sdk" },
     { name = "lightgbm" },
+    { name = "logbar" },
+    { name = "loguru" },
     { name = "matplotlib" },
     { name = "mlflow" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -1217,6 +1219,8 @@ app = [
     { name = "databricks-sdk" },
     { name = "flask" },
     { name = "gunicorn" },
+    { name = "logbar" },
+    { name = "loguru" },
     { name = "psycopg", extra = ["binary", "pool"] },
 ]
 dev = [
@@ -1231,7 +1235,12 @@ dev = [
     { name = "pydocstyle" },
     { name = "pyspark" },
     { name = "pytest" },
+    { name = "pytest-benchmark" },
+    { name = "pytest-blast-radius", marker = "python_full_version >= '3.12'" },
+    { name = "pytest-check" },
     { name = "pytest-cov" },
+    { name = "pytest-deadfixtures" },
+    { name = "pytest-instafail" },
     { name = "pytest-mock" },
     { name = "pytest-xdist" },
     { name = "ruff" },
@@ -1259,6 +1268,10 @@ requires-dist = [
     { name = "gunicorn", marker = "extra == 'app'", specifier = ">=23.0.0" },
     { name = "interrogate", marker = "extra == 'dev'", specifier = ">=1.7.0" },
     { name = "lightgbm", specifier = ">=4.5.0,<5.0.0" },
+    { name = "logbar", specifier = ">=0.4.16,<1.0.0" },
+    { name = "logbar", marker = "extra == 'app'", specifier = ">=0.4.16,<1.0.0" },
+    { name = "loguru", specifier = ">=0.7.2,<1.0.0" },
+    { name = "loguru", marker = "extra == 'app'", specifier = ">=0.7.2,<1.0.0" },
     { name = "matplotlib", specifier = ">=3.9.0,<4.0.0" },
     { name = "mlflow", specifier = ">=3.5.1,<4.0.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.14.0" },
@@ -1275,7 +1288,12 @@ requires-dist = [
     { name = "pydocstyle", marker = "extra == 'dev'", specifier = ">=6.3.0" },
     { name = "pyspark", marker = "extra == 'dev'", specifier = ">=4.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
+    { name = "pytest-benchmark", marker = "extra == 'dev'", specifier = ">=5.1.0" },
+    { name = "pytest-blast-radius", marker = "python_full_version >= '3.12' and extra == 'dev'", specifier = ">=0.2.0" },
+    { name = "pytest-check", marker = "extra == 'dev'", specifier = ">=2.5.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=6.0.0" },
+    { name = "pytest-deadfixtures", marker = "extra == 'dev'", specifier = ">=2.2.1" },
+    { name = "pytest-instafail", marker = "extra == 'dev'", specifier = ">=0.5.0" },
     { name = "pytest-mock", marker = "extra == 'dev'", specifier = ">=3.14.0" },
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.6.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.9.0" },
@@ -2140,6 +2158,25 @@ name = "llvmlite"
 version = "0.36.0"
 source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/19/66/6b2c49c7c68da48d17059882fdb9ad9ac9e5ac3f22b00874d7996e3c44a8/llvmlite-0.36.0.tar.gz", hash = "sha256:765128fdf5f149ed0b889ffbe2b05eb1717f8e20a5c87fa2b4018fbcce0fcfc9", size = 126219, upload-time = "2021-03-12T13:41:52.064Z" }
+
+[[package]]
+name = "logbar"
+version = "0.4.16"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/b8/1e/7f57620344a21e1340dfd05b8c97fd77c99362c500fc9cf4df887a6d768e/logbar-0.4.16.tar.gz", hash = "sha256:e3115ff8980cf91757ae8f2035528b44e40741ae5f168201c80d70a22df7e31d", size = 127585, upload-time = "2026-11-14T15:45:51.062Z" }
+
+[[package]]
+name = "loguru"
+version = "0.8.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "win32-setctime", marker = "sys_platform == 'win32'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/61/ce/b5bb93d4d9fc7a067f69140b3bb3782f6ad6360bc76e99b6e3d386cb1320/loguru-0.8.0.tar.gz", hash = "sha256:fb3e4623288e37700a0577f6e0ce776cc1860b5d95c657d67f07a2476b304867", size = 71232, upload-time = "2026-11-11T18:50:26.248Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c8/00/9ee7c8da7342b1a5524bca9d036f89e7d1d1e5a6345c9623763eeeac941f/loguru-0.8.0-py3-none-any.whl", hash = "sha256:e0fba09d6f76ba2d2f4bd1757122942f5a670c702e988b5efaeab99dacba0069", size = 69409, upload-time = "2026-11-11T18:50:24.148Z" },
+]
 
 [[package]]
 name = "mako"
@@ -3625,6 +3662,15 @@ wheels = [
 ]
 
 [[package]]
+name = "py-cpuinfo2"
+version = "10.1.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/dc/97/a8b1ddada14c8280a047c0746f95cb05d94a31b1a331cea22bcdc2b2a82d/py_cpuinfo2-10.1.1.tar.gz", hash = "sha256:7861133863663f16e06eca63b12904ef100b5760415e92372dac0162799a4771", size = 100840, upload-time = "2026-03-25T21:49:40.797Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/23/0a/ba69d2dde1ae12ef1d389ea5a216384c5ff6ef7a1e7a48d1e9b6686f6790/py_cpuinfo2-10.1.1-py3-none-any.whl", hash = "sha256:adc53396bfb206e6498d078ec2ab407f85799ecd819584ac36a8f80a2d4d762d", size = 23791, upload-time = "2026-03-25T21:49:39.574Z" },
+]
+
+[[package]]
 name = "py4j"
 version = "0.10.9.9"
 source = { registry = "https://pypi.org/simple" }
@@ -3927,6 +3973,44 @@ wheels = [
 ]
 
 [[package]]
+name = "pytest-benchmark"
+version = "5.3.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "py-cpuinfo2" },
+    { name = "pytest" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/13/d1/1bc61155de46f25473a06476ad1b3a94f96d40d49cfa98f82c1184117808/pytest_benchmark-5.3.1.tar.gz", hash = "sha256:c1ee70a58f9bfb1ac955cc634247a340b0df7bcb949071cfca396f16c6fc3516", size = 385467, upload-time = "2026-11-01T03:32:10.048Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/78/75/919ac85ad3f762e45aa369d2f68d40390e316474b6bb8434aeb6e3c8bf8b/pytest_benchmark-5.3.1-py3-none-any.whl", hash = "sha256:d7732a9952b1c4a4a32277adc693739126eab37afc3a711847f53805ccadc020", size = 49142, upload-time = "2026-11-01T03:32:08.359Z" },
+]
+
+[[package]]
+name = "pytest-blast-radius"
+version = "0.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pytest", marker = "python_full_version >= '3.12'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2a/f6/d8971ad342f9097568c6696b9dea7ad957b547ad18892494db6c94416204/pytest_blast_radius-0.2.0.tar.gz", hash = "sha256:899d4d58079659b053a97ce5c086feb4de5ba5ccc9c5d5fd41e61fac93861ca1", size = 98074, upload-time = "2026-10-23T12:18:08.636Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/57/81/53bbe5cff120f063409c6ccbf02dc60dd1548fbbfef62955af79f48a553f/pytest_blast_radius-0.2.0-py3-none-any.whl", hash = "sha256:412197fe94c4d48b046ec1e73310c5c56b60c0ddf464ca5e238946462cb25db6", size = 84352, upload-time = "2026-10-23T12:18:06.868Z" },
+]
+
+[[package]]
+name = "pytest-check"
+version = "3.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "packaging" },
+    { name = "pytest" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ef/20/98d1f7e561a62ff5db56600bbf5036be0d493942d1fbe799a3398923eb7b/pytest_check-3.1.0.tar.gz", hash = "sha256:fa984e984a894bbfb610f2e27a2a42ccc049beafd5bde1e693dbe74daf4fbfd1", size = 51134, upload-time = "2026-11-18T05:00:48.861Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f0/e0/380f597aff49b86d16aa35a9c5a8dc2503ffd9c5e426e235940ad7081b58/pytest_check-3.1.0-py3-none-any.whl", hash = "sha256:d99d6978879a3fee2983a11d3663a7b8a0559db09c834677e68642659e0b0960", size = 24064, upload-time = "2026-11-18T05:00:47.643Z" },
+]
+
+[[package]]
 name = "pytest-cov"
 version = "7.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3938,6 +4022,30 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/b1/51/a849f96e117386044471c8ec2bd6cfebacda285da9525c9106aeb28da671/pytest_cov-7.1.0.tar.gz", hash = "sha256:30674f2b5f6351aa09702a9c8c364f6a01c27aae0c1366ae8016160d1efc56b2", size = 55592, upload-time = "2026-03-21T20:11:16.284Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/9d/7a/d968e294073affff457b041c2be9868a40c1c71f4a35fcc1e45e5493067b/pytest_cov-7.1.0-py3-none-any.whl", hash = "sha256:a0461110b7865f9a271aa1b51e516c9a95de9d696734a2f71e3e78f46e1d4678", size = 22876, upload-time = "2026-03-21T20:11:14.438Z" },
+]
+
+[[package]]
+name = "pytest-deadfixtures"
+version = "4.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pytest" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/28/c4/8d10bdc376aed9da4b69ccfb95b758e6e0cacfdf2285c5e09ac2a5b17b5c/pytest_deadfixtures-4.0.0.tar.gz", hash = "sha256:0ea8cb729774b91332eecdfd85508d3d5562a4ecc762b668f422c9f7c6d0802d", size = 12454, upload-time = "2026-10-29T18:33:31.941Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/db/24/46f92f4c3659309ea34f0c3743fe9347af08f2b5df8ecb281e772e23afad/pytest_deadfixtures-4.0.0-py3-none-any.whl", hash = "sha256:4d00d80ac5dae8a2c707e915f68c10e0121acc7c2f001844f394e7dc94db533c", size = 7141, upload-time = "2026-10-29T18:33:30.694Z" },
+]
+
+[[package]]
+name = "pytest-instafail"
+version = "0.5.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pytest" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/86/bd/e0ba6c3cd20b9aa445f0af229f3a9582cce589f083537978a23e6f14e310/pytest-instafail-0.5.0.tar.gz", hash = "sha256:33a606f7e0c8e646dc3bfee0d5e3a4b7b78ef7c36168cfa1f3d93af7ca706c9e", size = 5849, upload-time = "2023-03-31T17:17:32.161Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e8/c0/c32dc39fc172e684fdb3d30169843efb65c067be1e12689af4345731126e/pytest_instafail-0.5.0-py3-none-any.whl", hash = "sha256:6855414487e9e4bb76a118ce952c3c27d3866af15487506c4ded92eb72387819", size = 4176, upload-time = "2023-03-31T17:17:30.065Z" },
 ]
 
 [[package]]
@@ -5122,6 +5230,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/a4/34/4dd12fc8bb7d61c91467ec3efe415ffa7d5456f799954b40c5bbaeae470e/werkzeug-3.1.9.tar.gz", hash = "sha256:55ca7c70a75689be937aa27f8ff4b018f06ff4838fc73045560bf0f5a1291060", size = 940188, upload-time = "2026-09-27T18:33:41.637Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a1/38/df03f564f43cec2684823f3cccae1a652ee7face1cbaa76fb223096e64d7/werkzeug-3.1.9-py3-none-any.whl", hash = "sha256:6392e50c78460ba618e5b21f08a71f59c99ce99cdc6cf6e3dd7e6ccca8754fab", size = 228700, upload-time = "2026-09-27T18:33:39.685Z" },
+]
+
+[[package]]
+name = "win32-setctime"
+version = "1.2.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/1a/e4/f0f252c65f9bf7c4042b1f707ef338d49f799da582234e1d3e6e2cfca291/win32_setctime-1.2.1.tar.gz", hash = "sha256:077b35471bf1ff1d71e165c919ddc0cecf51b8e1802f5d820d33a96e2f6717dd", size = 4983, upload-time = "2026-10-25T18:21:32.318Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/bd/df/5593480bc1e932eeae28e4fa182ab68174edd0d77409ced3b6491d02d1d5/win32_setctime-1.2.1-py3-none-any.whl", hash = "sha256:a9edc685b35414bec69392c866ed82456ad125ac4a6a4b703ec1d8b462d4f477", size = 4215, upload-time = "2026-10-25T18:21:30.939Z" },
 ]
 
 [[package]]

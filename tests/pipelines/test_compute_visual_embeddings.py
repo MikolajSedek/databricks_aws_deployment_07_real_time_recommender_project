@@ -11,7 +11,12 @@ from PIL import Image
 from pyspark.sql import DataFrame, SparkSession
 from pytest_mock import MockerFixture
 
-from src.python.modules.features.visual_embeddings import DeterministicPillowImageEncoder
+from src.python.modules.features.visual_embeddings import (
+    DeterministicPillowImageEncoder,
+    VisualEmbeddingRecord,
+    compute_image_sha256,
+)
+from src.python.modules.features.visual_embeddings_csv import save_embeddings_to_csv
 from src.python.modules.utils.config import VISUAL_EMBEDDING_DEFAULT_REVISION, RecommenderProjectConfig
 from src.python.pipelines import compute_visual_embeddings
 
@@ -105,6 +110,68 @@ def test_run_compute_visual_embeddings_scenarios(
     assert sim_df.count() == expected_pairs
 
 
+def test_run_compute_visual_embeddings_loads_precomputed_csv_without_invoking_encoder(
+    spark: SparkSession,
+    sample_visual_catalog_fixture: tuple[DataFrame, DataFrame, Path, datetime],
+    pillow_config_and_encoder: tuple[RecommenderProjectConfig, DeterministicPillowImageEncoder],
+    mocker: MockerFixture,
+) -> None:
+    """Verify precomputed CSV bypasses PyTorch/encoder inference when all WebP SHA-256 hashes match."""
+    mixed_df, _, img_dir, ref_time = sample_visual_catalog_fixture
+    config, encoder = pillow_config_and_encoder
+    encode_spy = mocker.spy(encoder, "encode_images")
+
+    csv_records = [
+        VisualEmbeddingRecord(
+            product_id="PRD-001",
+            image_sha256=compute_image_sha256(img_dir / "PRD-001.webp"),
+            model_name="google/siglip-base-patch16-224",
+            embedding_dim=4,
+            embedding=(1.0, 0.0, 0.0, 0.0),
+            embedded_at=ref_time,
+        ),
+        VisualEmbeddingRecord(
+            product_id="PRD-002",
+            image_sha256=compute_image_sha256(img_dir / "PRD-002.webp"),
+            model_name="google/siglip-base-patch16-224",
+            embedding_dim=4,
+            embedding=(0.98, 0.2, 0.0, 0.0),
+            embedded_at=ref_time,
+        ),
+        VisualEmbeddingRecord(
+            product_id="PRD-003",
+            image_sha256=compute_image_sha256(img_dir / "PRD-003.webp"),
+            model_name="google/siglip-base-patch16-224",
+            embedding_dim=4,
+            embedding=(0.0, 0.0, 1.0, 0.0),
+            embedded_at=ref_time,
+        ),
+    ]
+    csv_path = save_embeddings_to_csv(csv_records, img_dir / "product_image_embeddings.csv")
+
+    summary, emb_df, sim_df = compute_visual_embeddings.run_compute_visual_embeddings(
+        spark=spark,
+        config=config,
+        encoder=encoder,
+        products_df=mixed_df,
+        existing_embeddings_df=None,
+        volume_root_override=img_dir,
+        precomputed_csv_path=csv_path,
+        top_k=2,
+        persist_tables=False,
+        reference_time=ref_time,
+    )
+
+    encode_spy.assert_not_called()
+    assert summary.loaded_from_csv == 3
+    assert summary.embedded_new_or_changed == 3
+    assert summary.model_name == "google/siglip-base-patch16-224"
+    assert summary.skipped_missing_or_svg == 1
+    assert summary.similarity_pairs_written == 6
+    assert emb_df.count() == 3
+    assert sim_df.count() == 6
+
+
 def test_run_compute_visual_embeddings_persists_similarity_before_embeddings_without_overwrite_schema(
     spark: SparkSession,
     sample_visual_catalog_fixture: tuple[DataFrame, DataFrame, Path, datetime],
@@ -148,8 +215,11 @@ def test_run_compute_visual_embeddings_persists_similarity_before_embeddings_wit
     writer.saveAsTable.assert_called_once_with("recommender_dev.ml_features.product_visual_similarity")
 
 
-def test_compute_visual_embeddings_cli_forwards_model_revision(mocker: MockerFixture) -> None:
-    """Verify CLI main() forwards --model-revision into RecommenderProjectConfig and invokes orchestrator."""
+def test_compute_visual_embeddings_cli_forwards_model_revision_and_precomputed_csv(
+    mocker: MockerFixture,
+    tmp_path: Path,
+) -> None:
+    """Verify CLI main() forwards --model-revision and --precomputed-csv into the orchestrator."""
     fake_spark = mocker.MagicMock()
     mocker.patch(
         "src.python.pipelines.compute_visual_embeddings.SparkSession.getActiveSession",
@@ -162,16 +232,18 @@ def test_compute_visual_embeddings_cli_forwards_model_revision(mocker: MockerFix
                 model_name="google/siglip-base-patch16-224",
                 retrieval_engine="faiss_flat_ip",
                 total_catalog_products=360,
-                embedded_new_or_changed=0,
-                reused_from_cache=360,
+                embedded_new_or_changed=360,
+                reused_from_cache=0,
                 skipped_missing_or_svg=0,
                 similarity_pairs_written=10800,
+                loaded_from_csv=360,
             ),
             mocker.MagicMock(),
             mocker.MagicMock(),
         ),
     )
 
+    csv_file = tmp_path / "product_image_embeddings.csv"
     runner = CliRunner()
     result = runner.invoke(
         compute_visual_embeddings.main,
@@ -182,10 +254,13 @@ def test_compute_visual_embeddings_cli_forwards_model_revision(mocker: MockerFix
             "siglip",
             "--model-revision",
             VISUAL_EMBEDDING_DEFAULT_REVISION,
+            "--precomputed-csv",
+            str(csv_file),
         ],
     )
     assert result.exit_code == 0, result.output
     run_spy.assert_called_once()
     passed_config = run_spy.call_args.kwargs["config"]
     assert passed_config.visual_embedding_model_revision == VISUAL_EMBEDDING_DEFAULT_REVISION
-    assert "Visual embeddings complete" in result.output
+    assert run_spy.call_args.kwargs["precomputed_csv_path"] == csv_file
+    assert "csv_loaded=360" in result.output

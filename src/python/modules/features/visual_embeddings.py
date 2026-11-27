@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib
-import logging
 import random
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -15,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
+from loguru import logger
 from PIL import Image
 from pydantic.dataclasses import dataclass
 from pyspark.sql import DataFrame, SparkSession
@@ -37,8 +37,7 @@ from src.python.modules.utils.config import (
     VISUAL_EMBEDDING_DEFAULT_REVISION,
     VISUAL_SIMILARITY_TOP_K,
 )
-
-logger = logging.getLogger(__name__)
+from src.python.modules.utils.progress import ProgressTracker, iter_with_progress
 
 SUPPORTED_RASTER_SUFFIXES: tuple[str, ...] = (".webp", ".png", ".jpg", ".jpeg")
 
@@ -55,6 +54,9 @@ _TRANSIENT_ERROR_MARKERS: tuple[str, ...] = (
     "timed out",
     "connection reset",
 )
+_HNSW_EF_CONSTRUCTION: int = 128
+_HNSW_MIN_EF_SEARCH: int = 64
+_NUMPY_CHUNK_SIZE: int = 512
 
 IMAGE_EMBEDDINGS_SCHEMA = StructType(
     [
@@ -173,7 +175,7 @@ def identify_stale_product_images(
     stale_records: list[ProductImageRecord] = []
     unchanged_ids: set[str] = set()
 
-    for row in product_rows:
+    for row in iter_with_progress(product_rows, desc="Hashing product thumbnails", unit="img"):
         product_id = str(row["product_id"])
         image_volume_path = str(row.get("image_volume_path") or "")
         resolved = resolve_product_image_path(image_volume_path, volume_root_override=volume_root_override)
@@ -268,22 +270,24 @@ class SiglipImageEncoder:
         torch = importlib.import_module("torch")
 
         batches: list[np.ndarray] = []
-        for start in range(0, len(image_paths), self._batch_size):
-            batch_paths = image_paths[start : start + self._batch_size]
-            pil_images = [Image.open(path).convert("RGB") for path in batch_paths]
-            try:
-                inputs = self._processor(images=pil_images, return_tensors="pt")
-                pixel_values = inputs["pixel_values"].to(self._device)
-                with torch.no_grad():
-                    raw_features = self._model.get_image_features(pixel_values=pixel_values)
-                feature_tensor = self._extract_feature_tensor(raw_features)
-                feature_arr = feature_tensor.detach().cpu().numpy().astype(np.float32)
-                if feature_arr.ndim == 3:
-                    feature_arr = feature_arr.mean(axis=1)
-                batches.append(feature_arr)
-            finally:
-                for img in pil_images:
-                    img.close()
+        with ProgressTracker(desc="Encoding images (SigLIP)", total=len(image_paths), unit="img") as progress:
+            for start in range(0, len(image_paths), self._batch_size):
+                batch_paths = image_paths[start : start + self._batch_size]
+                pil_images = [Image.open(path).convert("RGB") for path in batch_paths]
+                try:
+                    inputs = self._processor(images=pil_images, return_tensors="pt")
+                    pixel_values = inputs["pixel_values"].to(self._device)
+                    with torch.no_grad():
+                        raw_features = self._model.get_image_features(pixel_values=pixel_values)
+                    feature_tensor = self._extract_feature_tensor(raw_features)
+                    feature_arr = feature_tensor.detach().cpu().numpy().astype(np.float32)
+                    if feature_arr.ndim == 3:
+                        feature_arr = feature_arr.mean(axis=1)
+                    batches.append(feature_arr)
+                finally:
+                    for img in pil_images:
+                        img.close()
+                progress.update(len(batch_paths))
         return l2_normalize_embeddings(np.vstack(batches))
 
 
@@ -329,16 +333,18 @@ class OpenClipImageEncoder:
         torch = importlib.import_module("torch")
 
         batches: list[np.ndarray] = []
-        for start in range(0, len(image_paths), self._batch_size):
-            batch_paths = image_paths[start : start + self._batch_size]
-            tensors: list[Any] = []
-            for path in batch_paths:
-                with Image.open(path) as img:
-                    tensors.append(self._preprocess(img.convert("RGB")))
-            batch_tensor = torch.stack(tensors).to(self._device)
-            with torch.no_grad():
-                features = self._model.encode_image(batch_tensor)
-            batches.append(features.detach().cpu().numpy().astype(np.float32))
+        with ProgressTracker(desc="Encoding images (OpenCLIP)", total=len(image_paths), unit="img") as progress:
+            for start in range(0, len(image_paths), self._batch_size):
+                batch_paths = image_paths[start : start + self._batch_size]
+                tensors: list[Any] = []
+                for path in batch_paths:
+                    with Image.open(path) as img:
+                        tensors.append(self._preprocess(img.convert("RGB")))
+                batch_tensor = torch.stack(tensors).to(self._device)
+                with torch.no_grad():
+                    features = self._model.encode_image(batch_tensor)
+                batches.append(features.detach().cpu().numpy().astype(np.float32))
+                progress.update(len(batch_paths))
         return l2_normalize_embeddings(np.vstack(batches))
 
 
@@ -351,6 +357,27 @@ def _is_transient_endpoint_error(exc: Exception) -> bool:
         return True
     msg = str(exc).lower()
     return any(marker in msg for marker in _TRANSIENT_ERROR_MARKERS)
+
+
+def _normalize_response_payload(response: Any) -> dict[str, Any]:
+    """Convert an SDK or raw mapping response into a plain dictionary payload."""
+    if hasattr(response, "as_dict"):
+        return dict(response.as_dict())
+    if isinstance(response, Mapping):
+        return dict(response)
+    return {}
+
+
+def _extract_vector_from_predictions(predictions: Any) -> list[float] | None:
+    """Extract a 1D float embedding vector from a `predictions` list payload, if present."""
+    if not isinstance(predictions, list) or not predictions:
+        return None
+    first = predictions[0]
+    if isinstance(first, list):
+        return [float(v) for v in first]
+    if isinstance(first, Mapping) and isinstance(first.get("embedding"), list):
+        return [float(v) for v in first["embedding"]]
+    return None
 
 
 class DatabricksAIGatewayImageEncoder:
@@ -390,13 +417,7 @@ class DatabricksAIGatewayImageEncoder:
     @staticmethod
     def _extract_embedding_vector(response: Any) -> list[float]:
         """Normalize heterogeneous External Model embedding response payloads into a 1D float list."""
-        if hasattr(response, "as_dict"):
-            payload = response.as_dict()
-        elif isinstance(response, Mapping):
-            payload = dict(response)
-        else:
-            payload = {}
-
+        payload = _normalize_response_payload(response)
         if isinstance(payload.get("embedding"), list):
             return [float(v) for v in payload["embedding"]]
 
@@ -404,13 +425,9 @@ class DatabricksAIGatewayImageEncoder:
         if isinstance(data, list) and data and isinstance(data[0], Mapping) and "embedding" in data[0]:
             return [float(v) for v in data[0]["embedding"]]
 
-        predictions = payload.get("predictions")
-        if isinstance(predictions, list) and predictions:
-            first = predictions[0]
-            if isinstance(first, list):
-                return [float(v) for v in first]
-            if isinstance(first, Mapping) and isinstance(first.get("embedding"), list):
-                return [float(v) for v in first["embedding"]]
+        from_predictions = _extract_vector_from_predictions(payload.get("predictions"))
+        if from_predictions is not None:
+            return from_predictions
 
         raise ValueError(f"Unsupported embedding payload returned by endpoint '{payload}'.")
 
@@ -432,7 +449,7 @@ class DatabricksAIGatewayImageEncoder:
                     0.0, self._base_backoff_seconds * 0.25
                 )
                 logger.warning(
-                    "Transient AI Gateway error on '%s' (attempt %s/%s): %s; retrying in %.2fs",
+                    "Transient AI Gateway error on '{}' (attempt {}/{}): {}; retrying in {:.2f}s",
                     path.name,
                     attempt + 1,
                     self._max_retries,
@@ -447,12 +464,18 @@ class DatabricksAIGatewayImageEncoder:
         if not image_paths:
             return np.empty((0, 0), dtype=np.float32)
         client = self._get_client()
-        if self._max_concurrency == 1 or len(image_paths) == 1:
-            vectors = [self._query_single_image(client, path) for path in image_paths]
-        else:
-            workers = min(self._max_concurrency, len(image_paths))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                vectors = list(pool.map(lambda p: self._query_single_image(client, p), image_paths))
+        vectors: list[list[float]] = []
+        with ProgressTracker(desc="Encoding images (AI Gateway)", total=len(image_paths), unit="img") as progress:
+            if self._max_concurrency == 1 or len(image_paths) == 1:
+                for path in image_paths:
+                    vectors.append(self._query_single_image(client, path))
+                    progress.update(1)
+            else:
+                workers = min(self._max_concurrency, len(image_paths))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for vec in pool.map(lambda p: self._query_single_image(client, p), image_paths):
+                        vectors.append(vec)
+                        progress.update(1)
         return l2_normalize_embeddings(np.asarray(vectors, dtype=np.float32))
 
 
@@ -477,20 +500,17 @@ class DeterministicPillowImageEncoder:
             return np.empty((0, 0), dtype=np.float32)
 
         vectors: list[np.ndarray] = []
-        for path in image_paths:
+        for path in iter_with_progress(image_paths, desc="Encoding images (Pillow)", unit="img"):
             with Image.open(path) as img:
                 rgb = img.convert("RGB")
-                # 64-dim color signature (4x4x4 quantized RGB color histogram)
                 small_hist = np.asarray(rgb.resize((64, 64), Image.Resampling.BILINEAR), dtype=np.uint8)
                 quant = (small_hist // 64).astype(np.int32)
                 bins = quant[:, :, 0] * 16 + quant[:, :, 1] * 4 + quant[:, :, 2]
                 hist = np.bincount(bins.ravel(), minlength=64).astype(np.float32)
                 hist_norm = hist / max(1.0, float(hist.sum()))
 
-                # 64-dim spatial silhouette signature (8x8 luminance map)
                 gray_grid = np.asarray(rgb.convert("L").resize((8, 8), Image.Resampling.BILINEAR), dtype=np.float32)
                 spatial = (gray_grid.ravel() / 255.0).astype(np.float32)
-
                 vectors.append(np.concatenate([hist_norm, spatial], axis=0))
 
         return l2_normalize_embeddings(np.vstack(vectors))
@@ -499,6 +519,7 @@ class DeterministicPillowImageEncoder:
 def create_image_encoder(
     backend: str = VISUAL_EMBEDDING_DEFAULT_BACKEND,
     model_name: str = VISUAL_EMBEDDING_DEFAULT_MODEL,
+    *,
     endpoint_name: str | None = None,
     batch_size: int = 32,
     model_revision: str | None = VISUAL_EMBEDDING_DEFAULT_REVISION,
@@ -554,19 +575,107 @@ def _select_top_k_row_deterministic(
 
     kth_pos = n_items - effective_k
     kth_val = float(np.partition(row_scores, kth_pos)[kth_pos])
-
     strictly_gt = np.flatnonzero(row_scores > kth_val)
     eq_kth = np.flatnonzero(row_scores == kth_val)
 
     gt_candidates = [(float(row_scores[int(idx)]), id_list[int(idx)]) for idx in strictly_gt]
     gt_candidates.sort(key=lambda item: (-item[0], item[1]))
-
     remaining = effective_k - len(gt_candidates)
     if remaining <= 0:
         return gt_candidates[:effective_k]
 
     eq_candidates = sorted(id_list[int(idx)] for idx in eq_kth)
     return gt_candidates + [(kth_val, cand_id) for cand_id in eq_candidates[:remaining]]
+
+
+def _build_faiss_index(faiss_mod: Any, dim: int, effective_k: int, *, use_ann: bool, hnsw_m: int) -> tuple[Any, str]:
+    """Build either an exact `IndexFlatIP` or an `IndexHNSWFlat` FAISS inner-product index."""
+    if use_ann:
+        index = faiss_mod.IndexHNSWFlat(dim, int(hnsw_m), faiss_mod.METRIC_INNER_PRODUCT)
+        index.hnsw.efConstruction = _HNSW_EF_CONSTRUCTION
+        index.hnsw.efSearch = max(_HNSW_MIN_EF_SEARCH, effective_k * 2)
+        return index, "faiss_hnsw_ip"
+    return faiss_mod.IndexFlatIP(dim), "faiss_flat_ip"
+
+
+def _build_ranked_visual_pairs(
+    anchor_id: str,
+    ranked_neighbors: Sequence[tuple[float, str]],
+    engine_name: str,
+) -> list[VisualSimilarityPair]:
+    """Wrap ordered `(score, candidate_id)` tuples for one anchor into immutable `VisualSimilarityPair` objects."""
+    return [
+        VisualSimilarityPair(
+            anchor_product_id=anchor_id,
+            candidate_product_id=cand_id,
+            visual_cosine_sim=sim_score,
+            visual_rank=rank_num,
+            retrieval_engine=engine_name,
+        )
+        for rank_num, (sim_score, cand_id) in enumerate(ranked_neighbors, start=1)
+    ]
+
+
+def _compute_neighbors_with_faiss(
+    faiss_mod: Any,
+    product_ids: Sequence[str],
+    normed: np.ndarray,
+    *,
+    effective_k: int,
+    use_ann: bool,
+    hnsw_m: int,
+) -> list[VisualSimilarityPair]:
+    """Compute top-K visual cosine neighbors using FAISS Exact IP or HNSW ANN."""
+    n_items = len(product_ids)
+    index, engine_name = _build_faiss_index(
+        faiss_mod, dim=int(normed.shape[1]), effective_k=effective_k, use_ann=use_ann, hnsw_m=hnsw_m
+    )
+    index.add(normed)
+    scores_mat, indices_mat = index.search(normed, min(n_items, effective_k + 1))
+
+    pairs: list[VisualSimilarityPair] = []
+    for anchor_idx, anchor_id in enumerate(
+        iter_with_progress(product_ids, desc=f"Visual neighbors ({engine_name})", unit="sku")
+    ):
+        candidates = [
+            (float(np.clip(float(raw_score), -1.0, 1.0)), str(product_ids[int(cand_idx)]))
+            for raw_score, cand_idx in zip(scores_mat[anchor_idx], indices_mat[anchor_idx], strict=False)
+            if 0 <= int(cand_idx) < n_items and int(cand_idx) != anchor_idx
+        ]
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        pairs.extend(_build_ranked_visual_pairs(str(anchor_id), candidates[:effective_k], engine_name))
+    return pairs
+
+
+def _compute_neighbors_with_numpy(
+    product_ids: Sequence[str],
+    normed: np.ndarray,
+    *,
+    effective_k: int,
+    use_ann: bool,
+) -> list[VisualSimilarityPair]:
+    """Compute exact inner-product visual neighbors using chunked pure-NumPy `np.partition` selection."""
+    n_items = len(product_ids)
+    engine_name = "numpy_chunked_ip" if use_ann else "numpy_exact_ip"
+    chunk_size = _NUMPY_CHUNK_SIZE if use_ann else n_items
+    id_list = [str(pid) for pid in product_ids]
+
+    pairs: list[VisualSimilarityPair] = []
+    with ProgressTracker(desc=f"Visual neighbors ({engine_name})", total=n_items, unit="sku") as progress:
+        for start in range(0, n_items, chunk_size):
+            end = min(n_items, start + chunk_size)
+            sim_block = np.matmul(normed[start:end], normed.T)
+            for local_idx in range(end - start):
+                anchor_idx = start + local_idx
+                top_neighbors = _select_top_k_row_deterministic(
+                    raw_row_scores=sim_block[local_idx],
+                    anchor_idx=anchor_idx,
+                    id_list=id_list,
+                    effective_k=effective_k,
+                )
+                pairs.extend(_build_ranked_visual_pairs(id_list[anchor_idx], top_neighbors, engine_name))
+                progress.update(1)
+    return pairs
 
 
 def compute_visual_neighbors(
@@ -591,72 +700,14 @@ def compute_visual_neighbors(
         raise ValueError(f"Mismatch between product_ids ({n_items}) and embeddings rows ({normed.shape[0]}).")
 
     effective_k = min(top_k, n_items - 1)
-    dim = int(normed.shape[1])
     use_ann = n_items >= ann_threshold
     faiss_mod = _try_import_faiss() if prefer_faiss else None
 
-    pairs: list[VisualSimilarityPair] = []
     if faiss_mod is not None:
-        if use_ann:
-            index = faiss_mod.IndexHNSWFlat(dim, int(hnsw_m), faiss_mod.METRIC_INNER_PRODUCT)
-            index.hnsw.efConstruction = 128
-            index.hnsw.efSearch = max(64, effective_k * 2)
-            engine_name = "faiss_hnsw_ip"
-        else:
-            index = faiss_mod.IndexFlatIP(dim)
-            engine_name = "faiss_flat_ip"
-
-        index.add(normed)
-        scores_mat, indices_mat = index.search(normed, min(n_items, effective_k + 1))
-        for anchor_idx, anchor_id in enumerate(product_ids):
-            candidates: list[tuple[float, str]] = []
-            for raw_score, cand_idx in zip(scores_mat[anchor_idx], indices_mat[anchor_idx], strict=False):
-                c_idx = int(cand_idx)
-                if c_idx < 0 or c_idx == anchor_idx or c_idx >= n_items:
-                    continue
-                clipped = float(np.clip(float(raw_score), -1.0, 1.0))
-                candidates.append((clipped, str(product_ids[c_idx])))
-            candidates.sort(key=lambda item: (-item[0], item[1]))
-            for rank_num, (sim_score, cand_id) in enumerate(candidates[:effective_k], start=1):
-                pairs.append(
-                    VisualSimilarityPair(
-                        anchor_product_id=str(anchor_id),
-                        candidate_product_id=cand_id,
-                        visual_cosine_sim=sim_score,
-                        visual_rank=rank_num,
-                        retrieval_engine=engine_name,
-                    )
-                )
-        return pairs
-
-    # Pure-NumPy exact inner-product fallback using O(N) np.partition selection per row
-    # (chunked when N >= ann_threshold to cap peak similarity matrix memory).
-    engine_name = "numpy_chunked_ip" if use_ann else "numpy_exact_ip"
-    chunk_size = 512 if use_ann else n_items
-    id_list = [str(pid) for pid in product_ids]
-
-    for start in range(0, n_items, chunk_size):
-        end = min(n_items, start + chunk_size)
-        sim_block = np.matmul(normed[start:end], normed.T)
-        for local_idx in range(end - start):
-            anchor_idx = start + local_idx
-            top_neighbors = _select_top_k_row_deterministic(
-                raw_row_scores=sim_block[local_idx],
-                anchor_idx=anchor_idx,
-                id_list=id_list,
-                effective_k=effective_k,
-            )
-            for rank_num, (sim_score, cand_id) in enumerate(top_neighbors, start=1):
-                pairs.append(
-                    VisualSimilarityPair(
-                        anchor_product_id=id_list[anchor_idx],
-                        candidate_product_id=cand_id,
-                        visual_cosine_sim=sim_score,
-                        visual_rank=rank_num,
-                        retrieval_engine=engine_name,
-                    )
-                )
-    return pairs
+        return _compute_neighbors_with_faiss(
+            faiss_mod, product_ids, normed, effective_k=effective_k, use_ann=use_ann, hnsw_m=hnsw_m
+        )
+    return _compute_neighbors_with_numpy(product_ids, normed, effective_k=effective_k, use_ann=use_ann)
 
 
 def embed_stale_product_images(

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import click
+from loguru import logger
 
 from src.python.modules.ingestion.image_grid_slicer import process_catalog_grids_and_fallbacks
 
@@ -33,12 +34,26 @@ def main(
     """Slice 3x3 catalog contact sheets into 256x256 WebP images and render studio fallbacks for missing grids."""
     manifest_file = Path(manifest_path)
     grids_dir = Path(raw_grids_dir)
+    logger.info(
+        "Running slice_product_grids (manifest='{}', raw_grids='{}', output='{}', dry_run={}).",
+        manifest_path,
+        raw_grids_dir,
+        output_dir,
+        dry_run,
+    )
 
     if dry_run:
         payload = json.loads(manifest_file.read_text(encoding="utf-8"))
         grids = payload.get("grids", [])
         present = sum(1 for g in grids if (grids_dir / str(g["filename"])).is_file())
         missing = len(grids) - present
+        logger.info(
+            "Dry-run inventory: {} products across {} grids ({} present, {} missing).",
+            len(payload.get("products", [])),
+            len(grids),
+            present,
+            missing,
+        )
         click.echo(
             f"[DRY-RUN] Manifest has {len(payload.get('products', []))} products across {len(grids)} grids: "
             f"{present} present in {raw_grids_dir}, {missing} missing -> target {output_dir}"
@@ -52,6 +67,13 @@ def main(
         tile_size=tile_size,
         inset_margin_ratio=inset_margin,
         write_svg_fallback=True,
+    )
+    logger.info(
+        "Finished slicing {} products: {} grids sliced, {} fallback WebP, {} fallback SVG.",
+        summary.total_products,
+        summary.grids_sliced,
+        summary.webp_fallback_cards,
+        summary.svg_fallback_cards,
     )
     click.echo(
         f"Processed {summary.total_products} products: {summary.grids_sliced} grids sliced "

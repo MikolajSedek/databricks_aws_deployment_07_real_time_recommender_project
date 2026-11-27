@@ -12,6 +12,7 @@ from auth import extract_workspace_user_email, register_workspace_auth_guard
 from backend import RecommenderBackend, create_backend_from_env
 from dash import ALL, Input, Output, State, ctx, dcc, html
 from flask import Response, jsonify, request
+from loguru import logger
 from models import CarouselRecommendation, UserEventCard, UserRealtimeSnapshot
 
 _EVENT_BADGE_COLORS: dict[str, str] = {
@@ -43,6 +44,7 @@ DEFAULT_IMAGE_CACHE_MAX_AGE_SEC: int = 3600  # Browser cache duration for produc
 DEFAULT_MAX_DROPDOWN_USERS: int = 2000  # Maximum user personas loaded into inspection dropdown
 DEFAULT_MAX_DROPDOWN_PRODUCTS: int = 360  # Maximum catalog products loaded into dev event trigger selector
 DEFAULT_MAX_ACTIVE_USER_INSPECTIONS: int = 10  # Maximum active user cards displayed simultaneously
+_RESHUFFLE_TRIGGERS: frozenset[str] = frozenset({"reshuffle-btn", "user-count-dropdown", "view-mode-radio"})
 
 
 def _format_freshness_label(updated_at: datetime, now_utc: datetime) -> tuple[str, bool]:
@@ -67,81 +69,91 @@ def _render_rank_delta_badge(item: CarouselRecommendation) -> dbc.Badge | None:
     return None
 
 
-def _render_event_row(event: UserEventCard, is_latest_trigger: bool) -> dbc.ListGroupItem:
-    """Render one interaction row inside the user's rolling last-20 events timeline."""
-    badge_color = _EVENT_BADGE_COLORS.get(event.event_type, "secondary")
-    text_color = "dark" if badge_color == "light" else "white"
+def _render_event_details_column(event: UserEventCard, is_latest_trigger: bool) -> dbc.Col:
+    """Render the product metadata, taxonomy, price tier, and description column for an event row."""
     ts_label = event.event_timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
     price_tier_color = _PRICE_TIER_COLORS.get(event.price_category, "secondary")
     brand_prefix = f"{event.brand} · " if event.brand else ""
+    latest_badge = (
+        dbc.Badge("LATEST TRIGGER", color="success", className="ms-2", pill=True) if is_latest_trigger else None
+    )
 
+    return dbc.Col(
+        [
+            html.Div(
+                [
+                    html.Span(f"#{event.event_rank} ", className="text-muted small fw-semibold"),
+                    html.Strong(event.product_name, title=event.product_description, className="small"),
+                    latest_badge,
+                ],
+                className="d-flex align-items-center flex-wrap",
+            ),
+            html.Div(
+                [
+                    html.Span(
+                        f"{brand_prefix}{event.category} / {event.subcategory} · "
+                        f"${event.unit_price_usd:.2f} · {ts_label}",
+                        className="text-muted me-1",
+                    ),
+                    dbc.Badge(
+                        event.price_category.replace("_", " "),
+                        color=price_tier_color,
+                        className="me-1",
+                        style={"fontSize": "0.62rem"},
+                    ),
+                    dbc.Badge(
+                        f"{event.target_gender} · {event.target_age_group}",
+                        color="light",
+                        text_color="dark",
+                        className="border",
+                        style={"fontSize": "0.62rem"},
+                    ),
+                ],
+                className="d-flex align-items-center flex-wrap gap-1",
+                style={"fontSize": "0.75rem"},
+            ),
+            html.Div(
+                event.product_description,
+                className="text-secondary text-truncate",
+                style={"fontSize": "0.75rem", "maxWidth": "460px"},
+                title=event.product_description,
+            ),
+        ]
+    )
+
+
+def _render_event_badges_column(event: UserEventCard) -> dbc.Col:
+    """Render the right-aligned event-type and points badge column for an event row."""
+    badge_color = _EVENT_BADGE_COLORS.get(event.event_type, "secondary")
+    text_color = "dark" if badge_color == "light" else "white"
+    return dbc.Col(
+        [
+            dbc.Badge(
+                event.event_type.replace("PRODUCT_", ""),
+                color=badge_color,
+                text_color=text_color,
+                className="me-1",
+            ),
+            dbc.Badge(f"+{int(event.event_points)} pts", color="dark", pill=True),
+        ],
+        width="auto",
+        className="text-end",
+    )
+
+
+def _render_event_row(event: UserEventCard, is_latest_trigger: bool) -> dbc.ListGroupItem:
+    """Render one interaction row inside the user's rolling last-20 events timeline."""
+    thumb_col = dbc.Col(
+        html.Img(src=event.image_url, className="thumb-sm", alt=event.product_name),
+        width="auto",
+        className="pe-2",
+    )
     return dbc.ListGroupItem(
         dbc.Row(
             [
-                dbc.Col(
-                    html.Img(src=event.image_url, className="thumb-sm", alt=event.product_name),
-                    width="auto",
-                    className="pe-2",
-                ),
-                dbc.Col(
-                    [
-                        html.Div(
-                            [
-                                html.Span(f"#{event.event_rank} ", className="text-muted small fw-semibold"),
-                                html.Strong(event.product_name, title=event.product_description, className="small"),
-                                (
-                                    dbc.Badge("LATEST TRIGGER", color="success", className="ms-2", pill=True)
-                                    if is_latest_trigger
-                                    else None
-                                ),
-                            ],
-                            className="d-flex align-items-center flex-wrap",
-                        ),
-                        html.Div(
-                            [
-                                html.Span(
-                                    f"{brand_prefix}{event.category} / {event.subcategory} · "
-                                    f"${event.unit_price_usd:.2f} · {ts_label}",
-                                    className="text-muted me-1",
-                                ),
-                                dbc.Badge(
-                                    event.price_category.replace("_", " "),
-                                    color=price_tier_color,
-                                    className="me-1",
-                                    style={"fontSize": "0.62rem"},
-                                ),
-                                dbc.Badge(
-                                    f"{event.target_gender} · {event.target_age_group}",
-                                    color="light",
-                                    text_color="dark",
-                                    className="border",
-                                    style={"fontSize": "0.62rem"},
-                                ),
-                            ],
-                            className="d-flex align-items-center flex-wrap gap-1",
-                            style={"fontSize": "0.75rem"},
-                        ),
-                        html.Div(
-                            event.product_description,
-                            className="text-secondary text-truncate",
-                            style={"fontSize": "0.75rem", "maxWidth": "460px"},
-                            title=event.product_description,
-                        ),
-                    ]
-                ),
-                dbc.Col(
-                    [
-                        dbc.Badge(
-                            event.event_type.replace("PRODUCT_", ""),
-                            color=badge_color,
-                            text_color=text_color,
-                            className="me-1",
-                        ),
-                        dbc.Badge(f"+{int(event.event_points)} pts", color="dark", pill=True),
-                    ],
-                    width="auto",
-                    className="text-end",
-                ),
+                thumb_col,
+                _render_event_details_column(event, is_latest_trigger=is_latest_trigger),
+                _render_event_badges_column(event),
             ],
             className="align-items-center g-1",
         ),
@@ -171,11 +183,7 @@ def _render_carousel_item_card(item: CarouselRecommendation) -> dbc.Card:
             dbc.CardBody(
                 [
                     html.Div(item.product_name, className="fw-semibold small", title=item.product_name),
-                    html.Div(
-                        brand_subcat,
-                        className="text-muted",
-                        style={"fontSize": "0.72rem"},
-                    ),
+                    html.Div(brand_subcat, className="text-muted", style={"fontSize": "0.72rem"}),
                     html.Div(
                         [
                             dbc.Badge(
@@ -384,19 +392,8 @@ def render_user_inspection_card(
     )
 
 
-def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
-    """Create and configure the workspace-private Databricks Apps Dash application."""
-    resolved_backend = backend or create_backend_from_env()
-    enable_dev_trigger = os.getenv("ENABLE_TEST_EVENT_TRIGGER", "false").lower() == "true"
-
-    dash_app = dash.Dash(
-        __name__,
-        external_stylesheets=[dbc.themes.BOOTSTRAP],
-        title="Real-Time E-Commerce Recommender Inspector",
-        suppress_callback_exceptions=True,
-    )
-    server = dash_app.server
-    register_workspace_auth_guard(server)
+def _register_http_routes(server: Any, backend: RecommenderBackend) -> None:
+    """Register `/healthz` liveness probe and ETag-cached `/api/product-image/<product_id>` routes."""
 
     @server.route("/healthz")
     def healthz() -> tuple[Any, int]:
@@ -406,7 +403,7 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
     @server.route("/api/product-image/<product_id>")
     def product_image(product_id: str) -> Response:
         """Serve cached `.webp` or `.svg` product thumbnails with ETag-revalidated private caching."""
-        data, mime_type, etag = resolved_backend.load_product_image_bytes(product_id)
+        data, mime_type, etag = backend.load_product_image_bytes(product_id)
         if request.headers.get("If-None-Match") == etag:
             return Response(status=304, headers={"ETag": etag})
         return Response(
@@ -418,7 +415,10 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
             },
         )
 
-    all_users = resolved_backend.list_all_users(limit=DEFAULT_MAX_DROPDOWN_USERS)
+
+def _build_dropdown_options(backend: RecommenderBackend) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Load initial user selector options and dev test-event product dropdown options from the backend."""
+    all_users = backend.list_all_users(limit=DEFAULT_MAX_DROPDOWN_USERS)
     user_dropdown_options = [
         {
             "label": f"{u.user_id} | {u.gender} {u.age_group} | {u.persona_segment}",
@@ -434,128 +434,213 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
             ),
             "value": p["product_id"],
         }
-        for p in resolved_backend.list_catalog_products(limit=DEFAULT_MAX_DROPDOWN_PRODUCTS)
+        for p in backend.list_catalog_products(limit=DEFAULT_MAX_DROPDOWN_PRODUCTS)
+    ]
+    return user_dropdown_options, product_options
+
+
+def _build_header_row() -> dbc.Row:
+    """Build the top-level page title banner and workspace viewer identity badge row."""
+    return dbc.Row(
+        [
+            dbc.Col(
+                [
+                    html.H3("Real-Time E-Commerce Recommender Inspector", className="mb-0 fw-bold"),
+                    html.Small(
+                        "Zerobus -> Lakeflow SDP -> MLflow 3 LGBMRanker -> transformWithState -> Lakebase",
+                        className="text-muted",
+                    ),
+                ],
+                md=8,
+            ),
+            dbc.Col(
+                html.Div(id="viewer-identity-pill", className="text-md-end mt-2 mt-md-0"),
+                md=4,
+            ),
+        ],
+        className="align-items-center mb-3 pb-2 border-bottom",
+    )
+
+
+def _build_mode_and_cadence_cols() -> list[dbc.Col]:
+    """Build view-mode radio, user-count dropdown, and smart polling cadence dropdown columns."""
+    return [
+        dbc.Col(
+            [
+                dbc.Label("User View Mode", className="small fw-semibold mb-1"),
+                dbc.RadioItems(
+                    id="view-mode-radio",
+                    options=[
+                        {"label": "Live Active Feed", "value": "live"},
+                        {"label": "Random N Users", "value": "random"},
+                        {"label": "Pinned Specific Users", "value": "pinned"},
+                    ],
+                    value="live",
+                    inline=True,
+                ),
+            ],
+            md=4,
+        ),
+        dbc.Col(
+            [
+                dbc.Label("Users to Display", className="small fw-semibold mb-1"),
+                dcc.Dropdown(
+                    id="user-count-dropdown",
+                    options=[{"label": f"{n} Users", "value": n} for n in (5, 10, 20, 50)],
+                    value=DEFAULT_MAX_ACTIVE_USER_INSPECTIONS,
+                    clearable=False,
+                ),
+            ],
+            md=2,
+        ),
+        dbc.Col(
+            [
+                dbc.Label("Smart Poll Cadence", className="small fw-semibold mb-1"),
+                dcc.Dropdown(
+                    id="poll-cadence-dropdown",
+                    options=[
+                        {"label": "1s (Live)", "value": 1000},
+                        {"label": "2s (Default)", "value": DEFAULT_POLL_INTERVAL_MS},
+                        {"label": "5s", "value": 5000},
+                        {"label": "Paused", "value": 0},
+                    ],
+                    value=DEFAULT_POLL_INTERVAL_MS,
+                    clearable=False,
+                ),
+            ],
+            md=2,
+        ),
     ]
 
-    dash_app.layout = dbc.Container(
+
+def _build_actions_and_pinned_cols(user_dropdown_options: list[dict[str, str]]) -> list[dbc.Col]:
+    """Build action buttons and pinned-user multi-select columns."""
+    return [
+        dbc.Col(
+            [
+                dbc.Label("Actions", className="small fw-semibold mb-1 d-block"),
+                dbc.ButtonGroup(
+                    [
+                        dbc.Button("Reshuffle Random", id="reshuffle-btn", color="outline-primary", size="sm"),
+                        dbc.Button("Refresh Now", id="refresh-now-btn", color="primary", size="sm"),
+                    ]
+                ),
+            ],
+            md=4,
+            className="text-md-end",
+        ),
+        dbc.Col(
+            [
+                dbc.Label("Select Specific Users (Pinned Mode)", className="small fw-semibold mt-2 mb-1"),
+                dcc.Dropdown(
+                    id="specific-users-dropdown",
+                    options=user_dropdown_options,
+                    value=[],
+                    multi=True,
+                    placeholder="Search by user_id or persona segment...",
+                ),
+            ],
+            md=12,
+        ),
+    ]
+
+
+def _build_controls_card(user_dropdown_options: list[dict[str, str]]) -> dbc.Card:
+    """Build the filter, polling cadence, view mode, and pinned-users control panel."""
+    return dbc.Card(
+        dbc.CardBody(
+            dbc.Row(
+                _build_mode_and_cadence_cols() + _build_actions_and_pinned_cols(user_dropdown_options), className="g-2"
+            )
+        ),
+        className="mb-3 shadow-sm",
+    )
+
+
+def _build_app_layout(user_dropdown_options: list[dict[str, str]]) -> dbc.Container:
+    """Assemble the complete Dash container layout with client stores, interval timer, and cards slot."""
+    return dbc.Container(
         [
             dcc.Store(id="user-version-watermarks", data={}),
             dcc.Store(id="pinned-random-users", data=[]),
             dcc.Store(id="trigger-feedback-store", data={}),
             dcc.Interval(id="poll-interval", interval=DEFAULT_POLL_INTERVAL_MS, n_intervals=0, disabled=False),
-            dbc.Row(
-                [
-                    dbc.Col(
-                        [
-                            html.H3("Real-Time E-Commerce Recommender Inspector", className="mb-0 fw-bold"),
-                            html.Small(
-                                "Zerobus -> Lakeflow SDP -> MLflow 3 LGBMRanker -> transformWithState -> Lakebase",
-                                className="text-muted",
-                            ),
-                        ],
-                        md=8,
-                    ),
-                    dbc.Col(
-                        html.Div(id="viewer-identity-pill", className="text-md-end mt-2 mt-md-0"),
-                        md=4,
-                    ),
-                ],
-                className="align-items-center mb-3 pb-2 border-bottom",
-            ),
-            dbc.Card(
-                dbc.CardBody(
-                    dbc.Row(
-                        [
-                            dbc.Col(
-                                [
-                                    dbc.Label("User View Mode", className="small fw-semibold mb-1"),
-                                    dbc.RadioItems(
-                                        id="view-mode-radio",
-                                        options=[
-                                            {"label": "Live Active Feed", "value": "live"},
-                                            {"label": "Random N Users", "value": "random"},
-                                            {"label": "Pinned Specific Users", "value": "pinned"},
-                                        ],
-                                        value="live",
-                                        inline=True,
-                                    ),
-                                ],
-                                md=4,
-                            ),
-                            dbc.Col(
-                                [
-                                    dbc.Label("Users to Display", className="small fw-semibold mb-1"),
-                                    dcc.Dropdown(
-                                        id="user-count-dropdown",
-                                        options=[{"label": f"{n} Users", "value": n} for n in (5, 10, 20, 50)],
-                                        value=10,
-                                        clearable=False,
-                                    ),
-                                ],
-                                md=2,
-                            ),
-                            dbc.Col(
-                                [
-                                    dbc.Label("Smart Poll Cadence", className="small fw-semibold mb-1"),
-                                    dcc.Dropdown(
-                                        id="poll-cadence-dropdown",
-                                        options=[
-                                            {"label": "1s (Live)", "value": 1000},
-                                            {"label": "2s (Default)", "value": 2000},
-                                            {"label": "5s", "value": 5000},
-                                            {"label": "Paused", "value": 0},
-                                        ],
-                                        value=2000,
-                                        clearable=False,
-                                    ),
-                                ],
-                                md=2,
-                            ),
-                            dbc.Col(
-                                [
-                                    dbc.Label("Actions", className="small fw-semibold mb-1 d-block"),
-                                    dbc.ButtonGroup(
-                                        [
-                                            dbc.Button(
-                                                "Reshuffle Random",
-                                                id="reshuffle-btn",
-                                                color="outline-primary",
-                                                size="sm",
-                                            ),
-                                            dbc.Button("Refresh Now", id="refresh-now-btn", color="primary", size="sm"),
-                                        ]
-                                    ),
-                                ],
-                                md=4,
-                                className="text-md-end",
-                            ),
-                            dbc.Col(
-                                [
-                                    dbc.Label(
-                                        "Select Specific Users (Pinned Mode)", className="small fw-semibold mt-2 mb-1"
-                                    ),
-                                    dcc.Dropdown(
-                                        id="specific-users-dropdown",
-                                        options=user_dropdown_options,
-                                        value=[],
-                                        multi=True,
-                                        placeholder="Search by user_id or persona segment...",
-                                    ),
-                                ],
-                                md=12,
-                            ),
-                        ],
-                        className="g-2",
-                    )
-                ),
-                className="mb-3 shadow-sm",
-            ),
+            _build_header_row(),
+            _build_controls_card(user_dropdown_options),
             html.Div(id="live-sync-status-bar", className="mb-3 small text-muted"),
             html.Div(id="user-cards-container"),
         ],
         fluid=True,
         className="py-3",
     )
+
+
+def _resolve_triggered_product_id(
+    target_uid: str,
+    selected_products: list[str | None],
+    product_ids_meta: list[dict[str, Any]],
+) -> str | None:
+    """Locate the currently selected SKU in the product dropdown matching `target_uid`."""
+    return next(
+        (
+            pid
+            for pid, meta in zip(selected_products, product_ids_meta, strict=False)
+            if str(meta.get("user_id")) == target_uid and pid
+        ),
+        None,
+    )
+
+
+def _resolve_target_user_ids(
+    backend: RecommenderBackend,
+    *,
+    view_mode: str,
+    count: int,
+    specific_users: list[str] | None,
+    triggered: Any,
+    pinned_random_users: list[str] | None,
+) -> tuple[list[str], list[str]]:
+    """Resolve the active list of user IDs to display and updated random-mode pool."""
+    next_random_pool = list(pinned_random_users or [])
+    if view_mode == "pinned" and specific_users:
+        return list(specific_users), next_random_pool
+    if view_mode == "random":
+        if triggered in _RESHUFFLE_TRIGGERS or len(next_random_pool) != count:
+            next_random_pool = backend.fetch_random_user_ids(limit=count)
+        return next_random_pool, next_random_pool
+    return backend.fetch_live_active_user_ids(limit=count), next_random_pool
+
+
+def _build_dashboard_cards(
+    snapshots: list[UserRealtimeSnapshot],
+    prev_wm: dict[str, int],
+    current_wm: dict[str, int],
+    *,
+    now_utc: datetime,
+    enable_dev_trigger: bool,
+    product_options: list[dict[str, str]],
+    trigger_feedback_map: dict[str, str] | None,
+) -> list[dbc.Card]:
+    """Render user inspection cards highlighting cards whose carousel version advanced."""
+    feedback_lookup = trigger_feedback_map or {}
+    return [
+        render_user_inspection_card(
+            snap,
+            just_updated=(
+                snap.profile.user_id in prev_wm
+                and current_wm.get(snap.profile.user_id, 0) > prev_wm[snap.profile.user_id]
+            ),
+            now_utc=now_utc,
+            enable_dev_trigger=enable_dev_trigger,
+            product_options=product_options,
+            trigger_feedback=feedback_lookup.get(snap.profile.user_id),
+        )
+        for snap in snapshots
+    ]
+
+
+def _register_polling_callback(dash_app: dash.Dash) -> None:
+    """Register the Smart Watermark polling interval toggle callback."""
 
     @dash_app.callback(
         Output("poll-interval", "interval"),
@@ -565,8 +650,14 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
     def _configure_polling(cadence_ms: int) -> tuple[int, bool]:
         """Toggle Smart Watermark polling cadence or pause interval updates."""
         if not cadence_ms or int(cadence_ms) <= 0:
-            return 2000, True
+            logger.debug("WebUI Smart Watermark polling paused.")
+            return DEFAULT_POLL_INTERVAL_MS, True
+        logger.debug("WebUI Smart Watermark polling cadence set to {}ms.", int(cadence_ms))
         return int(cadence_ms), False
+
+
+def _register_dev_trigger_callback(dash_app: dash.Dash, backend: RecommenderBackend) -> None:
+    """Register the pattern-matching callback dispatching audited dev test events."""
 
     @dash_app.callback(
         Output("trigger-feedback-store", "data"),
@@ -589,19 +680,19 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
         trig = ctx.triggered_id
         target_uid = str(trig["user_id"])
         event_type = str(trig["event_type"])
-        selected_pid = next(
-            (
-                pid
-                for pid, meta in zip(selected_products, product_ids_meta, strict=False)
-                if str(meta.get("user_id")) == target_uid and pid
-            ),
-            None,
-        )
+        selected_pid = _resolve_triggered_product_id(target_uid, selected_products, product_ids_meta)
         if not selected_pid:
             return dash.no_update  # type: ignore[return-value]
 
         viewer = extract_workspace_user_email() or "local-dev@workspace"
-        result = resolved_backend.trigger_dev_test_event(
+        logger.info(
+            "UI dev test-event click: viewer={} user_id={} product_id={} event_type={}",
+            viewer,
+            target_uid,
+            selected_pid,
+            event_type,
+        )
+        result = backend.trigger_dev_test_event(
             user_id=target_uid,
             product_id=str(selected_pid),
             event_type=event_type,
@@ -610,6 +701,73 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
         updated = dict(current_feedback or {})
         updated[target_uid] = str(result.get("message", "Test event dispatched."))
         return updated
+
+
+def _execute_dashboard_refresh(
+    backend: RecommenderBackend,
+    *,
+    triggered: Any,
+    view_mode: str,
+    user_count: int,
+    specific_users: list[str] | None,
+    trigger_feedback_map: dict[str, str] | None,
+    previous_watermarks: dict[str, int] | None,
+    pinned_random_users: list[str] | None,
+    enable_dev_trigger: bool,
+    product_options: list[dict[str, str]],
+) -> tuple[Any, Any, Any, Any, Any]:
+    """Execute Smart Watermark Delta Polling and build refreshed dashboard outputs."""
+    count = max(1, int(user_count or DEFAULT_MAX_ACTIVE_USER_INSPECTIONS))
+    prev_wm = dict(previous_watermarks or {})
+    target_user_ids, next_random_pool = _resolve_target_user_ids(
+        backend,
+        view_mode=view_mode,
+        count=count,
+        specific_users=specific_users,
+        triggered=triggered,
+        pinned_random_users=pinned_random_users,
+    )
+    current_wm = backend.fetch_watermarks(target_user_ids)
+    is_unchanged_poll = (
+        triggered == "poll-interval" and current_wm == prev_wm and set(target_user_ids) == set(prev_wm.keys())
+    )
+    if is_unchanged_poll:
+        return (dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update)
+
+    viewer_email = extract_workspace_user_email() or "authenticated-workspace-user"
+    snapshots = backend.fetch_user_snapshots(target_user_ids, viewer_email=viewer_email)
+    now_utc = datetime.now(UTC)
+    cards = _build_dashboard_cards(
+        snapshots,
+        prev_wm,
+        current_wm,
+        now_utc=now_utc,
+        enable_dev_trigger=enable_dev_trigger,
+        product_options=product_options,
+        trigger_feedback_map=trigger_feedback_map,
+    )
+    logger.debug(
+        "Dashboard refreshed (trigger={}, mode={}, rendered_cards={}, viewer={}).",
+        triggered,
+        view_mode,
+        len(cards),
+        viewer_email,
+    )
+    status_text = (
+        f"Mode: {view_mode.upper()} · Showing {len(cards)} user(s) · " f"Last synced {now_utc.strftime('%H:%M:%S UTC')}"
+    )
+    viewer_pill = dbc.Badge(f"Workspace User: {viewer_email}", color="dark", pill=True, className="px-3 py-2")
+    return cards, current_wm, next_random_pool, status_text, viewer_pill
+
+
+def _register_dashboard_refresh_callback(
+    dash_app: dash.Dash,
+    backend: RecommenderBackend,
+    *,
+    enable_dev_trigger: bool,
+    product_options: list[dict[str, str]],
+) -> None:
+    """Register the Smart Watermark Delta Polling callback refreshing rendered user cards."""
 
     @dash_app.callback(
         Output("user-cards-container", "children"),
@@ -639,60 +797,58 @@ def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
         pinned_random_users: list[str] | None,
     ) -> tuple[Any, Any, Any, Any, Any]:
         """Execute Smart Watermark Delta Polling and render updated user cards with zero DOM flicker."""
-        triggered = ctx.triggered_id
-        count = max(1, int(user_count or 10))
-        prev_wm = dict(previous_watermarks or {})
-        next_random_pool = list(pinned_random_users or [])
-
-        if view_mode == "pinned" and specific_users:
-            target_user_ids = list(specific_users)
-        elif view_mode == "random":
-            if (
-                triggered in ("reshuffle-btn", "user-count-dropdown", "view-mode-radio")
-                or len(next_random_pool) != count
-            ):
-                next_random_pool = resolved_backend.fetch_random_user_ids(limit=count)
-            target_user_ids = next_random_pool
-        else:
-            target_user_ids = resolved_backend.fetch_live_active_user_ids(limit=count)
-
-        current_wm = resolved_backend.fetch_watermarks(target_user_ids)
-        is_interval_tick = triggered == "poll-interval"
-
-        if is_interval_tick and current_wm == prev_wm and set(target_user_ids) == set(prev_wm.keys()):
-            return (dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update)
-
-        viewer_email = extract_workspace_user_email() or "authenticated-workspace-user"
-        snapshots = resolved_backend.fetch_user_snapshots(target_user_ids, viewer_email=viewer_email)
-        now_utc = datetime.now(UTC)
-
-        cards = [
-            render_user_inspection_card(
-                snap,
-                just_updated=(
-                    snap.profile.user_id in prev_wm
-                    and current_wm.get(snap.profile.user_id, 0) > prev_wm[snap.profile.user_id]
-                ),
-                now_utc=now_utc,
-                enable_dev_trigger=enable_dev_trigger,
-                product_options=product_options,
-                trigger_feedback=(trigger_feedback_map or {}).get(snap.profile.user_id),
-            )
-            for snap in snapshots
-        ]
-
-        status_text = (
-            f"Mode: {view_mode.upper()} · Showing {len(cards)} user(s) · "
-            f"Last synced {now_utc.strftime('%H:%M:%S UTC')}"
+        return _execute_dashboard_refresh(
+            backend,
+            triggered=ctx.triggered_id,
+            view_mode=view_mode,
+            user_count=user_count,
+            specific_users=specific_users,
+            trigger_feedback_map=trigger_feedback_map,
+            previous_watermarks=previous_watermarks,
+            pinned_random_users=pinned_random_users,
+            enable_dev_trigger=enable_dev_trigger,
+            product_options=product_options,
         )
-        viewer_pill = dbc.Badge(f"Workspace User: {viewer_email}", color="dark", pill=True, className="px-3 py-2")
-        return cards, current_wm, next_random_pool, status_text, viewer_pill
 
+
+def create_dash_app(backend: RecommenderBackend | None = None) -> dash.Dash:
+    """Create and configure the workspace-private Databricks Apps Dash application."""
+    resolved_backend = backend or create_backend_from_env()
+    enable_dev_trigger = os.getenv("ENABLE_TEST_EVENT_TRIGGER", "false").lower() == "true"
+
+    dash_app = dash.Dash(
+        __name__,
+        external_stylesheets=[dbc.themes.BOOTSTRAP],
+        title="Real-Time E-Commerce Recommender Inspector",
+        suppress_callback_exceptions=True,
+    )
+    register_workspace_auth_guard(dash_app.server)
+    _register_http_routes(dash_app.server, resolved_backend)
+
+    user_dropdown_options, product_options = _build_dropdown_options(resolved_backend)
+    logger.info(
+        "Initialized Dash WebUI (backend={}, users_loaded={}, products_loaded={}, dev_trigger={}).",
+        type(resolved_backend).__name__,
+        len(user_dropdown_options),
+        len(product_options),
+        enable_dev_trigger,
+    )
+
+    dash_app.layout = _build_app_layout(user_dropdown_options)
+    _register_polling_callback(dash_app)
+    _register_dev_trigger_callback(dash_app, resolved_backend)
+    _register_dashboard_refresh_callback(
+        dash_app,
+        resolved_backend,
+        enable_dev_trigger=enable_dev_trigger,
+        product_options=product_options,
+    )
     return dash_app
 
 
 def create_server() -> Any:
     """WSGI application factory for Gunicorn (`gunicorn 'app:create_server()'`)."""
+    logger.info("Creating Gunicorn WSGI server for recommender_webui.")
     return create_dash_app().server
 
 
@@ -710,4 +866,5 @@ if __name__ == "__main__":
     # Production runs via Gunicorn (`app.yaml` binds 0.0.0.0:${DATABRICKS_APP_PORT:-8000}).
     host = os.environ.get("DATABRICKS_APP_HOST", "127.0.0.1")
     port = int(os.environ.get("DATABRICKS_APP_PORT", "8000"))
+    logger.info("Starting local Dash development server on http://{}:{}", host, port)
     create_dash_app().run(host=host, port=port, debug=False)

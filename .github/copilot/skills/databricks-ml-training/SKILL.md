@@ -75,6 +75,9 @@ data_engineering_dev.gold.vw_ml_* (Upstream Gold Feature Views from Project 05)
    - Plain models logged with `mlflow.xgboost.log_model(..., model_format="ubj")` are scored with `mlflow.pyfunc.spark_udf(spark, model_uri=..., env_manager="local")`.
 6. **Consuming Models in Databricks Apps & Real-Time APIs**:
    - For real-time scoring in Databricks Apps (FastAPI/Streamlit/AppKit), route requests through Databricks Model Serving endpoints using `WorkspaceClient.serving_endpoints.query()` or retrieve online features from Lakebase Postgres synced tables.
+7. **Decompose Training, HPO & Evaluation Pipelines into Small Single-Responsibility Functions**:
+   - Keep every training orchestrator, Optuna objective, feature prep step, evaluation helper, and governance function **≤ 70 physical lines** (target **15–35 lines**), **≤ 50 statements**, **McCabe CC < 10**, **nesting depth ≤ 3**, and **loop depth ≤ 2** (enforced by `ruff check` + `scripts/check_function_complexity.py`).
+   - Keep top-level training entrypoints thin (20–35 lines), delegating dataset splitting, Optuna study execution, final model retraining, holdout evaluation, MLflow signature/artifact logging, and `@Champion`/`@Challenger` alias governance to cohesive helper functions.
 
 ---
 

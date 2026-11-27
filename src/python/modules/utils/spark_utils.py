@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import logging
-
+from loguru import logger
 from pyspark.errors import AnalysisException
 from pyspark.sql import DataFrame, SparkSession
-
-logger = logging.getLogger(__name__)
 
 _LOCAL_SINGLE_PART_NAMESPACE_ERROR_CLASS = "REQUIRES_SINGLE_PART_NAMESPACE"
 
@@ -30,8 +27,7 @@ def read_optional_table(spark: SparkSession, table_fqn: str) -> DataFrame | None
             _LOCAL_SINGLE_PART_NAMESPACE_ERROR_CLASS in str(exc)
         ):
             logger.warning(
-                "Optional table '%s' cannot be resolved in local single-part spark_catalog (%s); "
-                "continuing with None.",
+                "Optional table '{}' cannot be resolved in local single-part spark_catalog ({}); continuing with None.",
                 table_fqn,
                 error_class or _LOCAL_SINGLE_PART_NAMESPACE_ERROR_CLASS,
             )

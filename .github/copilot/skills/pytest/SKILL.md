@@ -3,8 +3,8 @@ name: pytest
 description: "Authoritative skill and production patterns for local testing with pytest, pytest-mock, and PySpark: mirroring python module folders in tests, fixture-driven test data generation, multi-scenario parametrization with pytest.mark.parametrize, worker isolation under pytest-xdist, and mocking with the pytest-mock mocker fixture."
 compatibility: "pytest (>= 8.0), pytest-mock (>= 3.14), pytest-cov (>= 6.0), PySpark (>= 3.4)"
 metadata:
-  version: "2.0.0"
-  category: Testing & Quality Assurance
+  version: "2.1.0"
+category: Testing & Quality Assurance
 tags:
   - pytest
   - pytest-mock
@@ -96,11 +96,16 @@ This skill provides authoritative patterns, architectural standards, and coding 
      # PREFER: pytest-mock
      import pytest_mock
 
-     def test_modern(mocker: pytest_mock.MockerFixture):
-         mock_service = mocker.patch("module.service_client")
-         mock_client = mocker.MagicMock(spec=ExpectedClient)
-         ...
-     ```
+      def test_modern(mocker: pytest_mock.MockerFixture):
+          mock_service = mocker.patch("module.service_client")
+          mock_client = mocker.MagicMock(spec=ExpectedClient)
+          ...
+      ```
+
+5. **Keep Test Functions Concise, Flat & Low-Complexity**:
+   - Keep each test function focused on one behavior: target **10–35 lines** (hard ceiling **≤ 70 lines**, **McCabe cyclomatic complexity < 10** (`C901`), **≤ 9 branches** (`PLR0912`)).
+   - Eliminate loops and branching inside test bodies — use `@pytest.mark.parametrize(..., ids=[...])` for scenario matrices instead.
+   - Move repetitive mock wiring, multi-step arrange logic, and assertion helpers into reusable `@pytest.fixture` factories or dedicated helper functions so each test reads cleanly as Arrange → Act → Assert.
 
 ---
 

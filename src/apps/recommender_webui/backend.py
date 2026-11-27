@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import os
 import threading
 import time
@@ -14,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+from loguru import logger
 from models import CarouselRecommendation, UserEventCard, UserProfile, UserRealtimeSnapshot
 from runtime_clients import (
     VALID_EVENT_TYPES,
@@ -24,10 +24,31 @@ from runtime_clients import (
     resolve_app_db_user,
 )
 
-logger = logging.getLogger(__name__)
+_DEV_TRIGGER_MAX_PER_MIN: int = 10
+_DEFAULT_STATEMENT_TIMEOUT_MS: int = 15_000
+_MIN_STATEMENT_TIMEOUT_MS: int = 1_000
+_DEFAULT_IMAGE_CACHE_ENTRIES: int = 512
+_DEFAULT_POOL_MAX_LIFETIME_SEC: int = 40 * 60
+_RECENT_EVENTS_LIMIT: int = 20
 
-_DEV_TRIGGER_MAX_PER_MIN = 10
-_DEFAULT_STATEMENT_TIMEOUT_MS = 15_000
+_SELECT_SNAPSHOTS_SQL = """
+SELECT r.user_id, r.carousel_version, r.updated_at, r.excluded_counts, r.top_10_carousel,
+       COALESCE(u.gender, 'UNISEX'), COALESCE(u.age_group, 'ALL_ADULT'),
+       COALESCE(u.persona_segment, 'GENERAL'), COALESCE(u.budget_tier, 'MID'),
+       COALESCE(r.recent_events_20, '[]'::jsonb)
+FROM public.user_realtime_recommendations r
+LEFT JOIN public.dim_users_online u ON u.user_id = r.user_id
+WHERE r.user_id = ANY(%s)
+"""
+
+_SELECT_FALLBACK_RECENT_EVENTS_SQL = """
+SELECT user_id, event_rank, event_id, product_id, product_name, brand, product_description,
+       category, subcategory, target_gender, target_age_group, unit_price_usd, price_category,
+       event_type, event_points, event_timestamp
+FROM public.user_recent_events_20
+WHERE user_id = ANY(%s)
+ORDER BY user_id ASC, event_rank ASC
+"""
 
 
 class RecommenderBackend(Protocol):
@@ -58,7 +79,7 @@ class RecommenderBackend(Protocol):
         user_ids: list[str],
         viewer_email: str | None = None,
     ) -> list[UserRealtimeSnapshot]:
-        """Fetch atomic snapshots from `user_realtime_recommendations` and `user_recent_events_20`."""
+        """Fetch atomic snapshots from `user_realtime_recommendations` (and fallback `user_recent_events_20`)."""
         ...
 
     def trigger_dev_test_event(
@@ -79,7 +100,7 @@ class RecommenderBackend(Protocol):
 class _ThreadSafeImageCache:
     """Thread-safe bounded LRU byte cache with ETag computation for product thumbnails."""
 
-    def __init__(self, max_entries: int = 512) -> None:
+    def __init__(self, max_entries: int = _DEFAULT_IMAGE_CACHE_ENTRIES) -> None:
         """Initialize bounded LRU cache."""
         self._max_entries = max(16, max_entries)
         self._lock = threading.Lock()
@@ -119,6 +140,7 @@ class _PerUserRateLimiter:
             while q and (now - q[0]) > 60.0:
                 q.popleft()
             if len(q) >= self._max_per_minute:
+                logger.warning("Rate limit exceeded for user '{}' (limit={}/min).", user_email, self._max_per_minute)
                 raise ValueError(
                     f"Rate limit exceeded for {user_email}: max {self._max_per_minute} test events per minute."
                 )
@@ -128,6 +150,37 @@ class _PerUserRateLimiter:
 def _compute_etag(payload: bytes) -> str:
     """Return a quoted SHA-256 ETag header value for conditional browser revalidation."""
     return f'"{hashlib.sha256(payload).hexdigest()[:20]}"'
+
+
+def normalize_uc_volume_path(raw_path: str) -> str:
+    """Normalize Databricks Apps `valueFrom` UC Volume binding (`cat.schema.vol`) into `/Volumes/cat/schema/vol`."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("/") or ":\\" in cleaned or ":/" in cleaned:
+        return cleaned
+    parts = [part.strip() for part in cleaned.split(".") if part.strip()]
+    if len(parts) == 3:
+        return f"/Volumes/{parts[0]}/{parts[1]}/{parts[2]}"
+    return cleaned
+
+
+def _resolve_sslmode(sslmode: str | None) -> str:
+    """Resolve Postgres TLS sslmode, defaulting to strict `verify-full`."""
+    raw = sslmode if sslmode is not None else os.getenv("PGSSLMODE", "verify-full")
+    return raw.strip() or "verify-full"
+
+
+def _str_field(item: dict[str, Any], key: str, default: str = "") -> str:
+    """Return a stringified non-empty field value from a JSONB dict, or `default` when absent/falsy."""
+    raw = item.get(key)
+    return str(raw) if raw else default
+
+
+def _float_field(item: dict[str, Any], key: str, default: float = 0.0) -> float:
+    """Return a float field value from a JSONB dict, or `default` when absent/falsy."""
+    raw = item.get(key)
+    return float(raw) if raw else default
 
 
 def _load_image_from_dir(volume_dir: Path, product_id: str, fallback_svg_fn: Any) -> tuple[bytes, str, str]:
@@ -143,6 +196,7 @@ def _load_image_from_dir(volume_dir: Path, product_id: str, fallback_svg_fn: Any
         data = svg_path.read_bytes()
         return data, "image/svg+xml", _compute_etag(data)
 
+    logger.debug("Product image '{}' not found in '{}'; synthesizing fallback SVG.", safe_id, volume_dir)
     svg_bytes = fallback_svg_fn(safe_id).encode("utf-8")
     return svg_bytes, "image/svg+xml", _compute_etag(svg_bytes)
 
@@ -161,6 +215,43 @@ def _parse_catalog_product_row(r: tuple[Any, ...]) -> dict[str, Any]:
         "price_category": str(r[8] or "MID_RANGE"),
         "product_description": str(r[9] or ""),
     }
+
+
+def _parse_event_timestamp(raw_ts: Any, fallback_ts: datetime) -> datetime:
+    """Parse an event timestamp from datetime, epoch-ms, or ISO string with a deterministic fallback."""
+    if isinstance(raw_ts, datetime):
+        return raw_ts.astimezone(UTC) if raw_ts.tzinfo else raw_ts.replace(tzinfo=UTC)
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        return datetime.fromtimestamp(float(raw_ts) / 1000.0, tz=UTC)
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return fallback_ts
+
+
+def _parse_embedded_event_item(item: dict[str, Any], rank: int, fallback_ts: datetime) -> UserEventCard:
+    """Parse one embedded JSONB `recent_events_20` object (written by native Lakebase sink) into a UserEventCard."""
+    pid = _str_field(item, "product_id")
+    raw_ts = item["event_timestamp"] if item.get("event_timestamp") is not None else item.get("event_timestamp_ms")
+    raw_rank = item.get("event_rank")
+    return UserEventCard(
+        event_id=str(item.get("event_id", f"evt-{rank}")),
+        event_rank=int(raw_rank) if raw_rank else rank,
+        product_id=pid,
+        product_name=_str_field(item, "product_name", pid),
+        brand=_str_field(item, "brand"),
+        product_description=_str_field(item, "product_description"),
+        category=_str_field(item, "category"),
+        subcategory=_str_field(item, "subcategory"),
+        target_gender=_str_field(item, "target_gender", "UNISEX"),
+        target_age_group=_str_field(item, "target_age_group", "ALL_ADULT"),
+        unit_price_usd=_float_field(item, "unit_price_usd"),
+        price_category=_str_field(item, "price_category", "MID_RANGE"),
+        image_url=f"/api/product-image/{pid}",
+        event_type=_str_field(item, "event_type", "PRODUCT_CLICK"),
+        event_points=_float_field(item, "event_points"),
+        event_timestamp=_parse_event_timestamp(raw_ts, fallback_ts),
+    )
 
 
 def _parse_user_event_row(row: tuple[Any, ...]) -> tuple[str, UserEventCard]:
@@ -212,6 +303,65 @@ def _parse_carousel_item(item: dict[str, Any]) -> CarouselRecommendation:
     )
 
 
+def _build_user_snapshot(
+    uid: str,
+    rec: tuple[Any, ...],
+    recent_events: list[UserEventCard],
+) -> UserRealtimeSnapshot:
+    """Assemble a typed `UserRealtimeSnapshot` from a recommendation row and event cards."""
+    excl = dict(rec[3] or {})
+    raw_carousel = list(rec[4] or [])
+    carousel_cards = [_parse_carousel_item(item) for item in raw_carousel]
+    return UserRealtimeSnapshot(
+        profile=UserProfile(
+            user_id=uid,
+            gender=str(rec[5]),
+            age_group=str(rec[6]),
+            persona_segment=str(rec[7]),
+            budget_tier=str(rec[8]),
+        ),
+        carousel_version=int(rec[1]),
+        updated_at=rec[2],
+        excluded_30m_count=int(excl.get("excluded_30m", 0)),
+        excluded_cart_wishlist_count=int(excl.get("excluded_cart_wishlist", 0)),
+        excluded_90d_purchased_count=int(excl.get("excluded_90d_purchased", 0)),
+        recent_events=recent_events,
+        carousel=carousel_cards,
+    )
+
+
+def _build_zerobus_test_event_payload(
+    *,
+    user_id: str,
+    product_id: str,
+    prod: dict[str, Any],
+    event_type: str,
+    triggered_by_email: str,
+    now_utc: datetime,
+) -> tuple[str, dict[str, Any]]:
+    """Construct a Zerobus event payload dictionary and event_id for a dev UI trigger."""
+    event_id = str(uuid.uuid4())
+    payload = {
+        "event_id": event_id,
+        "user_id": user_id,
+        "session_id": f"WEBUI-{uuid.uuid4().hex[:8]}",
+        "product_id": product_id,
+        "category": prod["category"],
+        "subcategory": prod["subcategory"],
+        "event_type": event_type,
+        "search_query": "",
+        "unit_price_usd": float(prod["unit_price_usd"]),
+        "device": {
+            "channel": "WEBUI_TEST_TRIGGER",
+            "geo_country": "US",
+            "triggered_by": triggered_by_email,
+        },
+        "event_timestamp_ms": int(now_utc.timestamp() * 1000),
+        "event_date": now_utc.strftime("%Y-%m-%d"),
+    }
+    return event_id, payload
+
+
 class LakebaseBackend:
     """Production Lakebase Postgres + UC Volume + Zerobus backend for Databricks Apps (zero `src.python` deps)."""
 
@@ -232,41 +382,57 @@ class LakebaseBackend:
         rate_limiter: _PerUserRateLimiter | None = None,
     ) -> None:
         """Initialize 45m OAuth-refreshing psycopg3 pool, image cache, and rate limiter."""
-        from psycopg.conninfo import make_conninfo
         from psycopg_pool import ConnectionPool
 
         self._host = host
         self._database = database
         self._port = port
-        self._images_dir = Path(images_volume_path) if images_volume_path else Path("/Volumes/unset")
+        normalized_vol = normalize_uc_volume_path(images_volume_path)
+        self._images_dir = Path(normalized_vol) if normalized_vol else Path("/Volumes/unset")
         self._target_events_table_fqn = target_events_table_fqn
-        self._token_provider = token_provider or AppLakebaseTokenProvider()
+        self._token_provider = token_provider if token_provider is not None else AppLakebaseTokenProvider()
         self._db_user = resolve_app_db_user(db_user)
-        self._sslmode = (sslmode or os.getenv("PGSSLMODE") or "verify-full").strip() or "verify-full"
-        self._statement_timeout_ms = max(1000, int(statement_timeout_ms))
-        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
-        self._image_cache = image_cache or _ThreadSafeImageCache(max_entries=512)
-        self._rate_limiter = rate_limiter or _PerUserRateLimiter()
-
-        def _make_conninfo() -> str:
-            return make_conninfo(
-                host=self._host,
-                port=self._port,
-                dbname=self._database,
-                user=self._db_user,
-                password=self._token_provider.get_oauth_bearer(),
-                sslmode=self._sslmode,
-                application_name="recommender_webui",
-                options=f"-c statement_timeout={self._statement_timeout_ms}",
+        self._sslmode = _resolve_sslmode(sslmode)
+        self._statement_timeout_ms = max(_MIN_STATEMENT_TIMEOUT_MS, int(statement_timeout_ms))
+        self._clock: Callable[[], datetime] = clock if clock is not None else (lambda: datetime.now(UTC))
+        self._image_cache = (
+            image_cache if image_cache is not None else _ThreadSafeImageCache(max_entries=_DEFAULT_IMAGE_CACHE_ENTRIES)
+        )
+        self._rate_limiter = rate_limiter if rate_limiter is not None else _PerUserRateLimiter()
+        self._make_conninfo = self._build_conninfo
+        self._pool = (
+            pool
+            if pool is not None
+            else ConnectionPool(
+                conninfo=self._make_conninfo,
+                min_size=1,
+                max_size=8,
+                max_lifetime=_DEFAULT_POOL_MAX_LIFETIME_SEC,
+                open=True,
             )
+        )
+        logger.info(
+            "Initialized LakebaseBackend (host='{}', db='{}', images_dir='{}', target_table='{}', sslmode='{}').",
+            self._host,
+            self._database,
+            self._images_dir,
+            self._target_events_table_fqn or "<unset>",
+            self._sslmode,
+        )
 
-        self._make_conninfo = _make_conninfo
-        self._pool = pool or ConnectionPool(
-            conninfo=_make_conninfo,
-            min_size=1,
-            max_size=8,
-            max_lifetime=40 * 60,
-            open=True,
+    def _build_conninfo(self) -> str:
+        """Build a fresh OAuth-authenticated psycopg3 connection string for pool connections."""
+        from psycopg.conninfo import make_conninfo
+
+        return make_conninfo(
+            host=self._host,
+            port=self._port,
+            dbname=self._database,
+            user=self._db_user,
+            password=self._token_provider.get_oauth_bearer(),
+            sslmode=self._sslmode,
+            application_name="recommender_webui",
+            options=f"-c statement_timeout={self._statement_timeout_ms}",
         )
 
     def _set_session_viewer(self, cur: Any, viewer_email: str | None) -> None:
@@ -305,7 +471,7 @@ class LakebaseBackend:
                     """,
                     (limit,),
                 )
-            return [
+            profiles = [
                 UserProfile(
                     user_id=row[0],
                     gender=row[1],
@@ -315,6 +481,8 @@ class LakebaseBackend:
                 )
                 for row in cur.fetchall()
             ]
+        logger.debug("Listed {} user profiles from Lakebase (search={}).", len(profiles), bool(search))
+        return profiles
 
     def list_catalog_products(self, limit: int = 360) -> list[dict[str, Any]]:
         """Return product choices from `public.dim_products_online`."""
@@ -329,7 +497,9 @@ class LakebaseBackend:
                 """,
                 (limit,),
             )
-            return [_parse_catalog_product_row(r) for r in cur.fetchall()]
+            products = [_parse_catalog_product_row(r) for r in cur.fetchall()]
+        logger.debug("Listed {} catalog products from Lakebase.", len(products))
+        return products
 
     def fetch_live_active_user_ids(self, limit: int = 10) -> list[str]:
         """Return top-N most recently updated `user_id` values via `idx_user_recs_updated_at`."""
@@ -374,85 +544,81 @@ class LakebaseBackend:
             )
             return {str(r[0]): int(r[1]) for r in cur.fetchall()}
 
+    def _parse_embedded_events_by_user(
+        self,
+        rec_rows: dict[str, tuple[Any, ...]],
+    ) -> tuple[dict[str, list[UserEventCard]], list[str]]:
+        """Parse embedded `recent_events_20` JSONB arrays and identify users needing fallback table lookup."""
+        events_by_user: dict[str, list[UserEventCard]] = {}
+        missing_uids: list[str] = []
+        for uid, rec in rec_rows.items():
+            embedded_raw = list(rec[9] or []) if len(rec) > 9 else []
+            if embedded_raw:
+                fallback_ts = rec[2] if isinstance(rec[2], datetime) else self._clock()
+                events_by_user[uid] = [
+                    _parse_embedded_event_item(evt, rank=idx, fallback_ts=fallback_ts)
+                    for idx, evt in enumerate(embedded_raw[:_RECENT_EVENTS_LIMIT], start=1)
+                ]
+            else:
+                missing_uids.append(uid)
+        return events_by_user, missing_uids
+
+    def _populate_fallback_recent_events(
+        self,
+        cur: Any,
+        missing_uids: list[str],
+        events_by_user: dict[str, list[UserEventCard]],
+    ) -> None:
+        """Query `public.user_recent_events_20` for users whose embedded JSONB array was empty."""
+        if not missing_uids:
+            return
+        cur.execute(_SELECT_FALLBACK_RECENT_EVENTS_SQL, (missing_uids,))
+        for row in cur.fetchall():
+            uid, card = _parse_user_event_row(row)
+            events_by_user.setdefault(uid, []).append(card)
+
     def fetch_user_snapshots(
         self,
         user_ids: list[str],
         viewer_email: str | None = None,
     ) -> list[UserRealtimeSnapshot]:
-        """Fetch atomic snapshots combining user profiles, last-20 events, and 10-item carousels."""
+        """Fetch atomic snapshots combining user profiles, last-20 events, and 10-item carousels.
+
+        Reads `recent_events_20` JSONB written atomically by the native Lakebase Structured Streaming sink,
+        falling back to `public.user_recent_events_20` for any user whose embedded JSONB array is empty.
+        """
         if not user_ids:
             return []
 
         with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             self._set_session_viewer(cur, viewer_email)
-            cur.execute(
-                """
-                SELECT r.user_id, r.carousel_version, r.updated_at, r.excluded_counts, r.top_10_carousel,
-                       COALESCE(u.gender, 'UNISEX'), COALESCE(u.age_group, 'ALL_ADULT'),
-                       COALESCE(u.persona_segment, 'GENERAL'), COALESCE(u.budget_tier, 'MID')
-                FROM public.user_realtime_recommendations r
-                LEFT JOIN public.dim_users_online u ON u.user_id = r.user_id
-                WHERE r.user_id = ANY(%s)
-                """,
-                (user_ids,),
-            )
+            cur.execute(_SELECT_SNAPSHOTS_SQL, (user_ids,))
             rec_rows = {str(r[0]): r for r in cur.fetchall()}
+            events_by_user, missing_uids = self._parse_embedded_events_by_user(rec_rows)
+            self._populate_fallback_recent_events(cur, missing_uids, events_by_user)
 
-            cur.execute(
-                """
-                SELECT user_id, event_rank, event_id, product_id, product_name, brand, product_description,
-                       category, subcategory, target_gender, target_age_group, unit_price_usd, price_category,
-                       event_type, event_points, event_timestamp
-                FROM public.user_recent_events_20
-                WHERE user_id = ANY(%s)
-                ORDER BY user_id ASC, event_rank ASC
-                """,
-                (user_ids,),
-            )
-            events_by_user: dict[str, list[UserEventCard]] = {}
-            for row in cur.fetchall():
-                uid, card = _parse_user_event_row(row)
-                events_by_user.setdefault(uid, []).append(card)
-
-            snapshots: list[UserRealtimeSnapshot] = []
-        for uid in user_ids:
-            rec = rec_rows.get(uid)
-            if rec is None:
-                continue
-            excl = dict(rec[3] or {})
-            raw_carousel = list(rec[4] or [])
-            carousel_cards = [_parse_carousel_item(item) for item in raw_carousel]
-            snapshots.append(
-                UserRealtimeSnapshot(
-                    profile=UserProfile(
-                        user_id=uid,
-                        gender=str(rec[5]),
-                        age_group=str(rec[6]),
-                        persona_segment=str(rec[7]),
-                        budget_tier=str(rec[8]),
-                    ),
-                    carousel_version=int(rec[1]),
-                    updated_at=rec[2],
-                    excluded_30m_count=int(excl.get("excluded_30m", 0)),
-                    excluded_cart_wishlist_count=int(excl.get("excluded_cart_wishlist", 0)),
-                    excluded_90d_purchased_count=int(excl.get("excluded_90d_purchased", 0)),
-                    recent_events=events_by_user.get(uid, []),
-                    carousel=carousel_cards,
-                )
-            )
+        snapshots = [
+            _build_user_snapshot(uid, rec_rows[uid], events_by_user.get(uid, [])) for uid in user_ids if uid in rec_rows
+        ]
+        logger.debug(
+            "Fetched {} user snapshots from Lakebase (requested={}, fallback_events_queried={}).",
+            len(snapshots),
+            len(user_ids),
+            len(missing_uids),
+        )
         return snapshots
 
-    def trigger_dev_test_event(
+    def _validate_dev_trigger_request(
         self,
         user_id: str,
         product_id: str,
         event_type: str,
         triggered_by_email: str,
     ) -> dict[str, Any]:
-        """Dispatch a validated, rate-limited, audited dev test event into Zerobus."""
+        """Validate environment flag, event type, rate limit, user existence, and product catalog entry."""
         if os.getenv("ENABLE_TEST_EVENT_TRIGGER", "false").lower() != "true":
             logger.warning(
-                "AUDIT dev_test_event status=denied reason=disabled triggered_by=%s user_id=%s product_id=%s",
+                "AUDIT dev_test_event status=denied reason=disabled triggered_by={} user_id={} product_id={}",
                 triggered_by_email,
                 user_id,
                 product_id,
@@ -473,34 +639,32 @@ class LakebaseBackend:
         prod = products.get(product_id)
         if prod is None:
             raise ValueError(f"Unknown product_id: {product_id}")
+        return prod
 
-        now_utc = self._clock()
-        event_id = str(uuid.uuid4())
-        payload = {
-            "event_id": event_id,
-            "user_id": user_id,
-            "session_id": f"WEBUI-{uuid.uuid4().hex[:8]}",
-            "product_id": product_id,
-            "category": prod["category"],
-            "subcategory": prod["subcategory"],
-            "event_type": event_type,
-            "search_query": "",
-            "unit_price_usd": float(prod["unit_price_usd"]),
-            "device": {
-                "channel": "WEBUI_TEST_TRIGGER",
-                "geo_country": "US",
-                "triggered_by": triggered_by_email,
-            },
-            "event_timestamp_ms": int(now_utc.timestamp() * 1000),
-            "event_date": now_utc.strftime("%Y-%m-%d"),
-        }
+    def trigger_dev_test_event(
+        self,
+        user_id: str,
+        product_id: str,
+        event_type: str,
+        triggered_by_email: str,
+    ) -> dict[str, Any]:
+        """Dispatch a validated, rate-limited, audited dev test event into Zerobus."""
+        prod = self._validate_dev_trigger_request(user_id, product_id, event_type, triggered_by_email)
+        event_id, payload = _build_zerobus_test_event_payload(
+            user_id=user_id,
+            product_id=product_id,
+            prod=prod,
+            event_type=event_type,
+            triggered_by_email=triggered_by_email,
+            now_utc=self._clock(),
+        )
         t0 = time.monotonic()
         _acked, error_count = publish_zerobus_test_event(payload, target_table_fqn=self._target_events_table_fqn)
         ack_ms = int((time.monotonic() - t0) * 1000)
         status = "acked" if error_count == 0 else "error"
         logger.info(
-            "AUDIT dev_test_event backend=lakebase status=%s triggered_by=%s user_id=%s "
-            "product_id=%s event_type=%s event_id=%s ack_ms=%d",
+            "AUDIT dev_test_event backend=lakebase status={} triggered_by={} user_id={} "
+            "product_id={} event_type={} event_id={} ack_ms={}",
             status,
             triggered_by_email,
             user_id,
@@ -536,10 +700,12 @@ def create_backend_from_env() -> RecommenderBackend:
     if use_mock:
         from mock_backend import LocalMockBackend
 
+        logger.info("Using LocalMockBackend for local WebUI development/testing.")
         return cast(RecommenderBackend, LocalMockBackend())
 
     pghost = os.getenv("PGHOST", "").strip()
     if not pghost:
+        logger.error("Refusing startup: PGHOST is unset and USE_MOCK_BACKEND is false.")
         raise RuntimeError(
             "PGHOST environment variable is required for LakebaseBackend. "
             "Bind the Lakebase database resource in databricks.yml or explicitly set "
@@ -547,13 +713,15 @@ def create_backend_from_env() -> RecommenderBackend:
         )
 
     catalog = os.getenv("RECOMMENDER_CATALOG", "").strip()
-    images_volume_path = os.getenv("PRODUCT_IMAGES_VOLUME_PATH", "").strip() or (
+    raw_images_path = os.getenv("PRODUCT_IMAGES_VOLUME_PATH", "").strip() or (
         f"/Volumes/{catalog}/gold/product_images" if catalog else ""
     )
+    images_volume_path = normalize_uc_volume_path(raw_images_path)
     target_events_table = os.getenv("ZEROBUS_TARGET_TABLE", "").strip() or (
         f"{catalog}.bronze.raw_user_events" if catalog else ""
     )
     if not images_volume_path:
+        logger.error("Refusing startup: neither PRODUCT_IMAGES_VOLUME_PATH nor RECOMMENDER_CATALOG is set.")
         raise RuntimeError("PRODUCT_IMAGES_VOLUME_PATH or RECOMMENDER_CATALOG must be set for LakebaseBackend.")
 
     return LakebaseBackend(

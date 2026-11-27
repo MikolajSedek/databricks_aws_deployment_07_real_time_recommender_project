@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
 from pydantic.dataclasses import dataclass
 
 from src.python.modules.utils.config import (
@@ -19,6 +20,7 @@ from src.python.modules.utils.config import (
     RecommenderProjectConfig,
     classify_price_category,
 )
+from src.python.modules.utils.progress import iter_with_progress
 
 
 @dataclass(frozen=True)
@@ -399,6 +401,109 @@ PERSONA_BLUEPRINTS: tuple[dict[str, Any], ...] = (
 )
 
 _GEO_COUNTRIES: tuple[str, ...] = ("US", "UK", "DE", "PL", "FR")
+_GRID_ROW_LABELS: tuple[str, ...] = (
+    "Top row left to right",
+    "Middle row left to right",
+    "Bottom row left to right",
+)
+
+
+def _build_product_record(
+    *,
+    spec: SubcategorySpec,
+    sku_counter: int,
+    brand_name: str,
+    edition_idx: int,
+    sil_idx: int,
+    silhouette: str,
+    color_idx: int,
+    color_name: str,
+    color_hex: str,
+    tile_index: int,
+    grid_batch_name: str,
+    resolved_volume_base: str,
+    created_ts: datetime,
+) -> dict[str, Any]:
+    """Build a single deterministic catalog SKU dictionary with pricing, description, and grid coordinates."""
+    low_price, high_price = spec.price_range_usd
+    gender_label = _GENDER_DISPLAY.get(spec.target_gender, spec.target_gender.lower())
+    age_label = _AGE_GROUP_DISPLAY.get(spec.target_age_group, spec.target_age_group.lower())
+    material = spec.materials[(sil_idx + edition_idx) % len(spec.materials)]
+    row_num = (tile_index // 3) + 1
+    col_num = (tile_index % 3) + 1
+    product_id = f"PRD-{sku_counter:03d}"
+
+    price_fraction = ((edition_idx * 9) + (sil_idx * 3) + color_idx) / float(CATALOG_SKUS_PER_SUBCATEGORY - 1)
+    unit_price = round(low_price + (high_price - low_price) * price_fraction, 2)
+    price_category = classify_price_category(unit_price)
+    price_tier_prose = price_category.lower().replace("_", "-")
+
+    product_name = f"{brand_name} {color_name} {material} {silhouette}"
+    product_description = (
+        f"{brand_name} {price_tier_prose} {color_name.lower()} {silhouette.lower()} crafted in "
+        f"{material.lower()} for {gender_label} ({age_label}), built for {spec.use_case_blurb}."
+    )
+    return {
+        "product_id": product_id,
+        "product_name": product_name,
+        "brand": brand_name,
+        "category": spec.category,
+        "subcategory": spec.subcategory,
+        "target_gender": spec.target_gender,
+        "target_age_group": spec.target_age_group,
+        "style_cluster": spec.style_cluster,
+        "unit_price_usd": unit_price,
+        "price_category": price_category,
+        "color_palette_hex": color_hex,
+        "complementary_subcategories": list(spec.complementary_subcategories),
+        "product_description": product_description,
+        "image_volume_path": f"{resolved_volume_base.rstrip('/')}/{product_id}.webp",
+        "grid_batch_id": f"{grid_batch_name}:r{row_num}c{col_num}",
+        "grid_sheet_name": grid_batch_name,
+        "grid_row": row_num,
+        "grid_col": col_num,
+        "created_at": created_ts,
+    }
+
+
+def _generate_subcategory_edition_products(
+    spec: SubcategorySpec,
+    *,
+    edition_idx: int,
+    brand_name: str,
+    grid_counter: int,
+    sku_start: int,
+    resolved_volume_base: str,
+    created_ts: datetime,
+) -> tuple[list[dict[str, Any]], int]:
+    """Generate 9 SKUs forming one 3x3 brand edition grid within a subcategory."""
+    grid_suffix = "a" if edition_idx == 0 else "b"
+    grid_batch_name = f"grid_{grid_counter:02d}_{spec.subcategory.lower()}_{grid_suffix}"
+    edition_products: list[dict[str, Any]] = []
+    sku_counter = sku_start
+    tile_index = 0
+    for sil_idx, silhouette in enumerate(spec.silhouettes):
+        for color_idx, (color_name, color_hex) in enumerate(spec.colors):
+            edition_products.append(
+                _build_product_record(
+                    spec=spec,
+                    sku_counter=sku_counter,
+                    brand_name=brand_name,
+                    edition_idx=edition_idx,
+                    sil_idx=sil_idx,
+                    silhouette=silhouette,
+                    color_idx=color_idx,
+                    color_name=color_name,
+                    color_hex=color_hex,
+                    tile_index=tile_index,
+                    grid_batch_name=grid_batch_name,
+                    resolved_volume_base=resolved_volume_base,
+                    created_ts=created_ts,
+                )
+            )
+            sku_counter += 1
+            tile_index += 1
+    return edition_products, sku_counter
 
 
 def generate_product_catalog(
@@ -415,67 +520,34 @@ def generate_product_catalog(
     sku_counter = 1
     grid_counter = 1
 
-    for spec in SUBCATEGORY_SPECS:
-        low_price, high_price = spec.price_range_usd
-        gender_label = _GENDER_DISPLAY.get(spec.target_gender, spec.target_gender.lower())
-        age_label = _AGE_GROUP_DISPLAY.get(spec.target_age_group, spec.target_age_group.lower())
+    for spec in iter_with_progress(
+        SUBCATEGORY_SPECS,
+        "Generating product catalog subcategories",
+        total=len(SUBCATEGORY_SPECS),
+        unit="subcat",
+    ):
         # 2 brand editions x 3 silhouettes x 3 colors = 18 unique SKUs per subcategory (2 x 3x3 grids)
-        subcat_slug = spec.subcategory.lower()
         for edition_idx, brand_name in enumerate(spec.brands):
-            grid_suffix = "a" if edition_idx == 0 else "b"
-            grid_batch_name = f"grid_{grid_counter:02d}_{subcat_slug}_{grid_suffix}"
+            edition_products, sku_counter = _generate_subcategory_edition_products(
+                spec,
+                edition_idx=edition_idx,
+                brand_name=brand_name,
+                grid_counter=grid_counter,
+                sku_start=sku_counter,
+                resolved_volume_base=resolved_volume_base,
+                created_ts=created_ts,
+            )
+            products.extend(edition_products)
             grid_counter += 1
-
-            tile_index = 0
-            for sil_idx, silhouette in enumerate(spec.silhouettes):
-                material = spec.materials[(sil_idx + edition_idx) % len(spec.materials)]
-                for color_idx, (color_name, color_hex) in enumerate(spec.colors):
-                    row_num = (tile_index // 3) + 1
-                    col_num = (tile_index % 3) + 1
-                    tile_index += 1
-
-                    product_id = f"PRD-{sku_counter:03d}"
-                    sku_counter += 1
-
-                    price_fraction = ((edition_idx * 9) + (sil_idx * 3) + color_idx) / float(
-                        CATALOG_SKUS_PER_SUBCATEGORY - 1
-                    )
-                    unit_price = round(low_price + (high_price - low_price) * price_fraction, 2)
-                    price_category = classify_price_category(unit_price)
-                    price_tier_prose = price_category.lower().replace("_", "-")
-
-                    product_name = f"{brand_name} {color_name} {material} {silhouette}"
-                    product_description = (
-                        f"{brand_name} {price_tier_prose} {color_name.lower()} {silhouette.lower()} crafted in "
-                        f"{material.lower()} for {gender_label} ({age_label}), built for {spec.use_case_blurb}."
-                    )
-
-                    products.append(
-                        {
-                            "product_id": product_id,
-                            "product_name": product_name,
-                            "brand": brand_name,
-                            "category": spec.category,
-                            "subcategory": spec.subcategory,
-                            "target_gender": spec.target_gender,
-                            "target_age_group": spec.target_age_group,
-                            "style_cluster": spec.style_cluster,
-                            "unit_price_usd": unit_price,
-                            "price_category": price_category,
-                            "color_palette_hex": color_hex,
-                            "complementary_subcategories": list(spec.complementary_subcategories),
-                            "product_description": product_description,
-                            "image_volume_path": f"{resolved_volume_base.rstrip('/')}/{product_id}.webp",
-                            "grid_batch_id": f"{grid_batch_name}:r{row_num}c{col_num}",
-                            "grid_sheet_name": grid_batch_name,
-                            "grid_row": row_num,
-                            "grid_col": col_num,
-                            "created_at": created_ts,
-                        }
-                    )
 
     if len(products) != CATALOG_TOTAL_PRODUCTS:
         raise ValueError(f"Expected {CATALOG_TOTAL_PRODUCTS} products, generated {len(products)}.")
+    logger.info(
+        "Generated {} catalog products across {} subcategories (volume_base='{}').",
+        len(products),
+        len(SUBCATEGORY_SPECS),
+        resolved_volume_base,
+    )
     return products
 
 
@@ -490,7 +562,12 @@ def generate_user_personas(
     weights = [float(blueprint["weight"]) for blueprint in PERSONA_BLUEPRINTS]
 
     users: list[dict[str, Any]] = []
-    for idx in range(1, num_users + 1):
+    for idx in iter_with_progress(
+        range(1, num_users + 1),
+        "Generating user personas",
+        total=num_users,
+        unit="user",
+    ):
         blueprint = rng.choices(PERSONA_BLUEPRINTS, weights=weights, k=1)[0]
         budget_tier, budget_mult = rng.choice(blueprint["budget_tiers"])
         users.append(
@@ -508,7 +585,65 @@ def generate_user_personas(
                 "created_at": created_ts,
             }
         )
+    logger.info(
+        "Generated {} synthetic user personas across {} blueprints (seed={}).",
+        len(users),
+        len(PERSONA_BLUEPRINTS),
+        seed,
+    )
     return users
+
+
+def _format_grid_row_description(row_label: str, row_slice: list[dict[str, Any]]) -> str:
+    """Format a 3-item studio prompt description line for one row of a 3x3 contact sheet."""
+    described_items = [
+        f"{p['product_name']} ({str(p.get('price_category', 'MID_RANGE'))} tier, "
+        f"{_PRICE_CATEGORY_VISUAL_CUES.get(str(p.get('price_category', 'MID_RANGE')), 'crisp retail finish')}) "
+        f"— {p['product_description']}"
+        for p in row_slice
+    ]
+    return f"{row_label}: {'; '.join(described_items)}."
+
+
+def _build_single_grid_prompt_entry(sheet_name: str, raw_items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build the structured Gemini contact-sheet prompt entry for a single 9-item 3x3 grid."""
+    sheet_items = sorted(raw_items, key=lambda x: (int(x["grid_row"]), int(x["grid_col"])))
+    if len(sheet_items) != 9:
+        raise ValueError(f"Grid sheet {sheet_name} must contain exactly 9 items, found {len(sheet_items)}.")
+
+    first = sheet_items[0]
+    brand = str(first.get("brand", ""))
+    gender_label = _GENDER_DISPLAY.get(str(first.get("target_gender", "UNISEX")), "unisex")
+    age_label = _AGE_GROUP_DISPLAY.get(str(first.get("target_age_group", "ALL_ADULT")), "all adults")
+    price_tiers = sorted({str(p.get("price_category", "MID_RANGE")) for p in sheet_items})
+    rows_text = [
+        _format_grid_row_description(_GRID_ROW_LABELS[row_idx], sheet_items[row_idx * 3 : (row_idx + 1) * 3])
+        for row_idx in range(3)
+    ]
+    prompt = (
+        f"A clean 3x3 e-commerce studio catalog grid on a pure solid white (#FFFFFF) background with even "
+        f"margins, strictly aligned 3 columns by 3 rows. Absolutely zero text, zero captions, zero numbers, "
+        f"zero price tags, zero labels, zero borders, and zero grid lines anywhere in the image. Pure visual "
+        f"product photography only. Collection aesthetic: {brand} {first['subcategory'].replace('_', ' ')} "
+        f"for {gender_label} ({age_label}), {'/'.join(price_tiers)} tier positioning. "
+        + " ".join(rows_text)
+        + " Crisp studio lighting, centered isolated garments or footwear pairs on pure white, "
+        "subtle soft natural contact shadow strictly beneath each product."
+    )
+    return {
+        "grid_sheet_name": sheet_name,
+        "filename": f"{sheet_name}.png",
+        "brand": brand,
+        "category": first["category"],
+        "subcategory": first["subcategory"],
+        "target_gender": first["target_gender"],
+        "target_age_group": first["target_age_group"],
+        "price_categories": price_tiers,
+        "min_price_usd": min(float(p.get("unit_price_usd", 0.0)) for p in sheet_items),
+        "max_price_usd": max(float(p.get("unit_price_usd", 0.0)) for p in sheet_items),
+        "product_ids": [p["product_id"] for p in sheet_items],
+        "prompt": prompt,
+    }
 
 
 def build_gemini_grid_prompts(products: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -518,59 +653,16 @@ def build_gemini_grid_prompts(products: list[dict[str, Any]]) -> list[dict[str, 
         sheet_name = str(item.get("grid_sheet_name") or str(item["grid_batch_id"]).split(":")[0])
         sheets.setdefault(sheet_name, []).append(item)
 
-    prompt_entries: list[dict[str, Any]] = []
-    for sheet_name in sorted(sheets.keys()):
-        sheet_items = sorted(sheets[sheet_name], key=lambda x: (int(x["grid_row"]), int(x["grid_col"])))
-        if len(sheet_items) != 9:
-            raise ValueError(f"Grid sheet {sheet_name} must contain exactly 9 items, found {len(sheet_items)}.")
-
-        first = sheet_items[0]
-        brand = str(first.get("brand", ""))
-        gender_label = _GENDER_DISPLAY.get(str(first.get("target_gender", "UNISEX")), "unisex")
-        age_label = _AGE_GROUP_DISPLAY.get(str(first.get("target_age_group", "ALL_ADULT")), "all adults")
-        price_tiers = sorted({str(p.get("price_category", "MID_RANGE")) for p in sheet_items})
-        min_price = min(float(p.get("unit_price_usd", 0.0)) for p in sheet_items)
-        max_price = max(float(p.get("unit_price_usd", 0.0)) for p in sheet_items)
-
-        row_names = ("Top row left to right", "Middle row left to right", "Bottom row left to right")
-        rows_text: list[str] = []
-        for row_idx in range(3):
-            row_slice = sheet_items[row_idx * 3 : (row_idx + 1) * 3]
-            described_items: list[str] = []
-            for p in row_slice:
-                tier = str(p.get("price_category", "MID_RANGE"))
-                visual_cue = _PRICE_CATEGORY_VISUAL_CUES.get(tier, "crisp retail finish")
-                described_items.append(f"{p['product_name']} ({tier} tier, {visual_cue}) — {p['product_description']}")
-            described = "; ".join(described_items)
-            rows_text.append(f"{row_names[row_idx]}: {described}.")
-
-        prompt = (
-            f"A clean 3x3 e-commerce studio catalog grid on a pure solid white (#FFFFFF) background with even "
-            f"margins, strictly aligned 3 columns by 3 rows. Absolutely zero text, zero captions, zero numbers, "
-            f"zero price tags, zero labels, zero borders, and zero grid lines anywhere in the image. Pure visual "
-            f"product photography only. Collection aesthetic: {brand} {first['subcategory'].replace('_', ' ')} "
-            f"for {gender_label} ({age_label}), {'/'.join(price_tiers)} tier positioning. "
-            + " ".join(rows_text)
-            + " Crisp studio lighting, centered isolated garments or footwear pairs on pure white, "
-            "subtle soft natural contact shadow strictly beneath each product."
+    sorted_sheet_names = sorted(sheets.keys())
+    return [
+        _build_single_grid_prompt_entry(sheet_name, sheets[sheet_name])
+        for sheet_name in iter_with_progress(
+            sorted_sheet_names,
+            "Building Gemini 3x3 grid prompts",
+            total=len(sorted_sheet_names),
+            unit="grid",
         )
-        prompt_entries.append(
-            {
-                "grid_sheet_name": sheet_name,
-                "filename": f"{sheet_name}.png",
-                "brand": brand,
-                "category": first["category"],
-                "subcategory": first["subcategory"],
-                "target_gender": first["target_gender"],
-                "target_age_group": first["target_age_group"],
-                "price_categories": price_tiers,
-                "min_price_usd": min_price,
-                "max_price_usd": max_price,
-                "product_ids": [p["product_id"] for p in sheet_items],
-                "prompt": prompt,
-            }
-        )
-    return prompt_entries
+    ]
 
 
 def export_catalog_manifest_and_prompts(
@@ -621,6 +713,13 @@ def export_catalog_manifest_and_prompts(
 
     prompts_path.parent.mkdir(parents=True, exist_ok=True)
     prompts_path.write_text("\n".join(md_lines), encoding="utf-8")
+    logger.info(
+        "Exported catalog manifest ({} SKUs) -> '{}' and {} grid prompts -> '{}'.",
+        len(products),
+        manifest_path,
+        len(prompt_entries),
+        prompts_path,
+    )
     return products, prompt_entries
 
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import html
 import importlib
-import logging
 import os
 import threading
 import time
@@ -12,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final
 
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 # Canonical allow-list of valid e-commerce interaction event types accepted by the dev trigger endpoint
 VALID_EVENT_TYPES: Final[frozenset[str]] = frozenset(
@@ -87,7 +86,7 @@ class AppLakebaseTokenProvider:
 
             self._cached_bearer = fresh_bearer
             self._expires_at = now + max(1, self.refresh_interval_seconds)
-            logger.debug("Refreshed app Lakebase OAuth bearer token (TTL=%ss).", self.refresh_interval_seconds)
+            logger.debug("Refreshed app Lakebase OAuth bearer token (TTL={}s).", self.refresh_interval_seconds)
             return self._cached_bearer
 
     def invalidate(self) -> None:
@@ -95,6 +94,7 @@ class AppLakebaseTokenProvider:
         with self._lock:
             self._cached_bearer = None
             self._expires_at = 0.0
+            logger.debug("Invalidated cached app Lakebase OAuth bearer token.")
 
 
 def publish_zerobus_test_event(
@@ -133,7 +133,7 @@ def publish_zerobus_test_event(
             """Increment error counter and emit structured warning."""
             nonlocal errors
             errors += 1
-            logger.warning("Zerobus dev test event error at offset=%s: %s", offset, error_message)
+            logger.warning("Zerobus dev test event error at offset={}: {}", offset, error_message)
 
     callback = _SingleEventCallback()
     if stream_factory is not None:
@@ -159,6 +159,12 @@ def publish_zerobus_test_event(
             stream.close()
 
     resolved_acked = acked if acked > 0 else max(0, 1 - errors)
+    logger.debug(
+        "Published Zerobus dev test event to '{}' (acked={}, errors={}).",
+        target_table_fqn,
+        resolved_acked,
+        errors,
+    )
     return resolved_acked, errors
 
 

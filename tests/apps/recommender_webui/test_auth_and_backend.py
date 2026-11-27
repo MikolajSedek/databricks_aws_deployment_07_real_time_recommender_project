@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +128,23 @@ def test_product_image_endpoint_revalidates_with_etag_304_without_immutable(
     assert cached_resp.status_code == 304
 
 
+@pytest.mark.parametrize(
+    ("raw_value", "expected_path"),
+    [
+        ("recommender_dev.gold.product_images", "/Volumes/recommender_dev/gold/product_images"),
+        ("/Volumes/recommender_dev/gold/product_images", "/Volumes/recommender_dev/gold/product_images"),
+        ("  recommender_prod.gold.product_images  ", "/Volumes/recommender_prod/gold/product_images"),
+        ("", ""),
+    ],
+    ids=["uc_three_part_fqn", "already_volumes_path", "trimmed_three_part_fqn", "empty_string"],
+)
+def test_normalize_uc_volume_path_converts_valuefrom_binding(raw_value: str, expected_path: str) -> None:
+    """Verify Databricks Apps valueFrom UC Volume bindings convert to POSIX /Volumes/... paths."""
+    import backend
+
+    assert backend.normalize_uc_volume_path(raw_value) == expected_path
+
+
 def test_create_backend_from_env_fails_closed_when_pghost_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify create_backend_from_env raises RuntimeError instead of failing open to LocalMockBackend (DB-8)."""
     import backend
@@ -211,6 +229,97 @@ def test_lakebase_backend_enforces_tls_identity_and_input_validation(
 
     with pytest.raises(ValueError, match="Unknown user_id"):
         lb.trigger_dev_test_event("USR-99999", "PRD-001", "PRODUCT_CLICK", "viewer@example.com")
+
+
+def test_lakebase_backend_fetch_user_snapshots_reads_embedded_and_fallback_recent_events(
+    mocker: MockerFixture,
+) -> None:
+    """Verify LakebaseBackend parses native embedded recent_events_20 JSONB and falls back when empty."""
+    import backend
+
+    now_utc = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    fake_cur = mocker.MagicMock()
+    fake_cur.fetchall.side_effect = [
+        [
+            (
+                "USR-00001",
+                5,
+                now_utc,
+                {"excluded_30m": 1, "excluded_cart_wishlist": 0, "excluded_90d_purchased": 1},
+                [{"rank": 1, "product_id": "PRD-010", "product_name": "Boot A", "brand": "Velaire"}],
+                "FEMALE",
+                "ADULT_35_54",
+                "WOMEN_FASHION_PROFESSIONAL",
+                "HIGH",
+                [
+                    {
+                        "event_id": "evt-native-1",
+                        "product_id": "PRD-001",
+                        "product_name": "Chelsea Boot",
+                        "brand": "Velaire",
+                        "event_type": "PRODUCT_CLICK",
+                        "event_points": 15.0,
+                        "event_timestamp_ms": int(now_utc.timestamp() * 1000),
+                    }
+                ],
+            ),
+            (
+                "USR-00002",
+                2,
+                now_utc,
+                {"excluded_30m": 0, "excluded_cart_wishlist": 1, "excluded_90d_purchased": 0},
+                [{"rank": 1, "product_id": "PRD-020", "product_name": "Sneaker B", "brand": "Northline"}],
+                "MALE",
+                "YOUNG_ADULT_20_34",
+                "MEN_SMART_CASUAL_FOOTWEAR",
+                "MID",
+                [],  # triggers fallback query to public.user_recent_events_20
+            ),
+        ],
+        [
+            (
+                "USR-00002",
+                1,
+                "evt-fallback-1",
+                "PRD-005",
+                "Oxford Shoe",
+                "Alder & Crown",
+                "Burnished leather oxford",
+                "Men_Footwear",
+                "Men_Dress_Shoes",
+                "MALE",
+                "ADULT_35_54",
+                220.0,
+                "LUXURY",
+                "PRODUCT_ADDED_TO_CART",
+                50.0,
+                now_utc,
+            )
+        ],
+    ]
+    fake_conn = mocker.MagicMock()
+    fake_conn.cursor.return_value.__enter__.return_value = fake_cur
+    fake_conn.transaction.return_value.__enter__.return_value = None
+    fake_pool = mocker.MagicMock()
+    fake_pool.connection.return_value.__enter__.return_value = fake_conn
+
+    lb = backend.LakebaseBackend(
+        host="lakebase.example.local",
+        db_user="sp-app-client-id",
+        images_volume_path="recommender_dev.gold.product_images",
+        target_events_table_fqn="recommender_dev.bronze.raw_user_events",
+        token_provider=mocker.MagicMock(get_oauth_bearer=lambda: "oauth-secret-value"),
+        pool=fake_pool,
+    )
+    assert lb._images_dir == Path("/Volumes/recommender_dev/gold/product_images")
+
+    snapshots = lb.fetch_user_snapshots(["USR-00001", "USR-00002"])
+    assert len(snapshots) == 2
+    assert snapshots[0].recent_events[0].event_id == "evt-native-1"
+    assert snapshots[1].recent_events[0].event_id == "evt-fallback-1"
+    # Fallback table queried ONLY for USR-00002 (whose embedded JSONB was empty)
+    fallback_call = next(c for c in fake_cur.execute.call_args_list if "user_recent_events_20" in c.args[0])
+    assert fallback_call.args[1] == (["USR-00002"],)
 
 
 def test_local_mock_backend_live_trigger_updates_version_exclusions_and_rate_limit(

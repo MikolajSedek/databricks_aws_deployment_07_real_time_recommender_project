@@ -8,15 +8,13 @@ Implements the official Databricks MLflow 3 Unity Catalog tracing and migration 
 from __future__ import annotations
 
 import importlib
-import logging
 import os
 from typing import Any
 
 import mlflow
+from loguru import logger
 from mlflow.entities.trace_location import UnityCatalog
 from pydantic.dataclasses import dataclass
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -63,12 +61,19 @@ def configure_uc_experiment_tracing(
         )
         try:
             exp = mlflow.set_experiment(experiment_name=experiment_name, trace_location=uc_location)
+            logger.info(
+                "Bound MLflow experiment '{}' (id={}) to UC trace location '{}.{}.{}'.",
+                experiment_name,
+                exp.experiment_id,
+                catalog_name,
+                schema_name,
+                table_prefix,
+            )
             return str(exp.experiment_id)
         except Exception as exc:
-            # An existing experiment may already be bound to a trace location; log loudly and activate it anyway.
             logger.warning(
-                "Failed to bind Unity Catalog trace location %s.%s.%s for experiment '%s'; "
-                "falling back to standard experiment activation: %s",
+                "Failed to bind Unity Catalog trace location {}.{}.{} for experiment '{}'; "
+                "falling back to standard experiment activation: {}",
                 catalog_name,
                 schema_name,
                 table_prefix,
@@ -77,17 +82,30 @@ def configure_uc_experiment_tracing(
             )
 
     exp = mlflow.set_experiment(experiment_name=experiment_name)
+    logger.info("Activated MLflow experiment '{}' (id={}).", experiment_name, exp.experiment_id)
     return str(exp.experiment_id)
+
+
+def _replay_single_child_span(child_data: Any) -> None:
+    """Replay one child span's name, type, inputs, and outputs inside an active parent span."""
+    with mlflow.start_span(
+        name=str(getattr(child_data, "name", "migrated_child_span")),
+        span_type=str(getattr(child_data, "span_type", "UNKNOWN")),
+    ) as child_span:
+        if getattr(child_data, "inputs", None) is not None:
+            child_span.set_inputs(child_data.inputs)
+        if getattr(child_data, "outputs", None) is not None:
+            child_span.set_outputs(child_data.outputs)
 
 
 def _replay_trace_spans(source_trace: Any, source_experiment_id: str) -> str | None:
     """Replay a legacy experiment trace's root and child spans into the active UC-bound experiment."""
     spans = list(getattr(getattr(source_trace, "data", None), "spans", []) or [])
-    info = getattr(source_trace, "info", None)
-    src_trace_id = str(getattr(info, "trace_id", "unknown_trace"))
     if not spans:
         return None
 
+    info = getattr(source_trace, "info", None)
+    src_trace_id = str(getattr(info, "trace_id", "unknown_trace"))
     root_span_data = next((s for s in spans if getattr(s, "parent_id", None) is None), spans[0])
     child_spans_data = [s for s in spans if s is not root_span_data]
 
@@ -103,14 +121,7 @@ def _replay_trace_spans(source_trace: Any, source_experiment_id: str) -> str | N
             }
         )
         for child_data in child_spans_data:
-            with mlflow.start_span(
-                name=str(getattr(child_data, "name", "migrated_child_span")),
-                span_type=str(getattr(child_data, "span_type", "UNKNOWN")),
-            ) as child_span:
-                if getattr(child_data, "inputs", None) is not None:
-                    child_span.set_inputs(child_data.inputs)
-                if getattr(child_data, "outputs", None) is not None:
-                    child_span.set_outputs(child_data.outputs)
+            _replay_single_child_span(child_data)
         root_span.set_outputs(getattr(root_span_data, "outputs", None) or {"status": "migrated_to_uc"})
 
     return mlflow.get_last_active_trace_id()
@@ -140,6 +151,13 @@ def _try_databricks_sdk_trace_migration(
                 "uc_trace_prefix_fqn": prefix_fqn,
             }
         )
+        logger.info(
+            "Migrated traces via databricks.migrations SDK from experiment '{}' ({}) -> '{}' ({}).",
+            source_experiment_name,
+            source_exp_id,
+            target_experiment_name,
+            target_exp_id,
+        )
         return TraceMigrationOutcome(
             source_experiment_id=source_exp_id,
             target_experiment_id=target_exp_id,
@@ -150,13 +168,13 @@ def _try_databricks_sdk_trace_migration(
         )
     except ModuleNotFoundError:
         logger.info(
-            "databricks.migrations SDK is not installed; falling back to MLflow trace replay for '%s' -> '%s'.",
+            "databricks.migrations SDK is not installed; falling back to MLflow trace replay for '{}' -> '{}'.",
             source_experiment_name,
             target_experiment_name,
         )
     except Exception as exc:
         logger.warning(
-            "databricks.migrations.migrate_traces_to_uc failed for '%s' -> '%s'; falling back to trace replay: %s",
+            "databricks.migrations.migrate_traces_to_uc failed for '{}' -> '{}'; falling back to trace replay: {}",
             source_experiment_name,
             target_experiment_name,
             exc,
@@ -185,13 +203,19 @@ def _replay_experiment_traces_to_target(
     if hasattr(mlflow, "flush_trace_async_logging"):
         mlflow.flush_trace_async_logging()
 
-    # Stamp idempotency tags on the target experiment so subsequent runs skip already-migrated history.
     mlflow.set_experiment_tags(
         {
             "migrated_from_experiment_id": source_exp_id,
             "migrated_trace_count": str(len(migrated_ids)),
             "uc_trace_prefix_fqn": prefix_fqn,
         }
+    )
+    logger.info(
+        "Replayed {} traces from experiment_id={} into target_experiment_id={} (prefix='{}').",
+        len(migrated_ids),
+        source_exp_id,
+        target_exp_id,
+        prefix_fqn,
     )
     return TraceMigrationOutcome(
         source_experiment_id=source_exp_id,
@@ -231,6 +255,7 @@ def migrate_experiment_traces_to_uc(
 
     source_exp = mlflow.get_experiment_by_name(source_experiment_name)
     if source_exp is None or str(source_exp.experiment_id) == target_exp_id:
+        logger.debug("No distinct legacy source experiment '{}' to migrate.", source_experiment_name)
         return TraceMigrationOutcome(
             source_experiment_id=None,
             target_experiment_id=target_exp_id,
@@ -244,6 +269,7 @@ def migrate_experiment_traces_to_uc(
     target_exp = mlflow.get_experiment(target_exp_id)
     target_tags = dict(getattr(target_exp, "tags", {}) or {})
     if not force_remigrate and target_tags.get("migrated_from_experiment_id") == source_exp_id:
+        logger.info("Skipping trace migration: source_experiment_id={} already migrated to UC.", source_exp_id)
         return TraceMigrationOutcome(
             source_experiment_id=source_exp_id,
             target_experiment_id=target_exp_id,
@@ -284,6 +310,7 @@ def migrate_v1_uc_traces_to_v2(
             v2_destination_prefix=v2_destination_prefix,
         )
         migration.run()
+        logger.info("Migrated v1 UC traces '{}' -> v2 prefix '{}'.", v1_source_schema, v2_destination_prefix)
         return "migrated_v1_to_v2_sql"
     except ModuleNotFoundError:
         logger.info("databricks.migrations.v1_to_v2 SDK is not installed; skipping v1->v2 UC trace migration.")

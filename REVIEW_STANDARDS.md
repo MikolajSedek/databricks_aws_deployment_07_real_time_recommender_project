@@ -30,7 +30,7 @@ Principles:
 | :--- | :--- | :--- | :--- |
 | **Blocker** | Security breach, data loss/corruption, secret leak, or production outage is possible | Plaintext token, destructive `overwrite` on a live ingest table, public app, auth bypass | **Must fix before merge** |
 | **High** | Likely incorrect behaviour or serious operational/security risk under normal use | Fail-open fallback, non-idempotent sink, prod config pointing at dev, swallowed registration errors | **Must fix before merge** or have an approved, dated waiver |
-| **Medium** | Maintainability, scalability or correctness risk with a workaround | O(n²) self-join without a cap, 500-line mixed-responsibility module, duplicated literals | Fix in the same PR or tracked issue with owner (≤ 2 sprints) |
+| **Medium** | Maintainability, scalability or correctness risk with a workaround | O(n²) self-join without a cap, 500-line mixed-responsibility module, overly long/complex function (> 70 lines, CC ≥ 10, nesting > 3), duplicated literals | Fix in the same PR or tracked issue with owner (≤ 2 sprints) |
 | **Low** | Minor risk, readability, small inefficiency | Nested `when` chain in loop, missing `sort_keys` | Fix opportunistically |
 | **Nit** | Preference, no impact | Naming, ordering | Optional |
 
@@ -46,6 +46,7 @@ A PR is **approvable** when: zero Blocker, zero un-waived High, all automated ga
 2. **Automated gates first** (reviewer does not start until green):
    ```bash
    uv run ruff check src/python src/apps tests scripts
+   uv run python scripts/check_function_complexity.py src/python src/apps scripts
    uv run black --check --line-length=120 src/python src/apps tests scripts
    uv run mypy src/python tests
    uv run bandit -c bandit.yaml -r src/python src/apps scripts -ll -ii
@@ -97,7 +98,7 @@ Each area is scored 1–5:
 | PY-2 | **Error handling**: never bare `except`, never `except Exception: pass`. Catch the narrowest exception, log with context, re-raise or convert to a domain error. A fallback is allowed only if it is explicit, logged at WARNING+, and **not** in a security or data-integrity path. |
 | PY-3 | **Configuration over literals**: catalogs, schemas, paths, branch ids, thresholds and weights come from `RecommenderProjectConfig`/CLI/bundle variables. A literal like `recommender_dev` appearing twice is a defect. |
 | PY-4 | **Module design**: single responsibility; modules > ~300 lines or mixing data + logic + I/O are split. Large static taxonomies live in versioned data files (YAML/JSON) with a validator, not in code. |
-| PY-4a | **Function sizing & composability**: functions > 50–70 lines or cyclomatic complexity ≥ 10 must be decomposed into small, single-responsibility composable functions. Always prefer function composition over monolithic procedures. Avoid deeply nested multi-level loops; extract inner loop operations into named helper functions. |
+| PY-4a | **Function sizing, complexity & decomposition (enforced by Ruff + pre-commit)**: hard ceilings per function are **≤ 70 physical lines** (target 15–35 lines; methods/properties 5–25 lines), **≤ 50 statements** (`PLR0915`), **McCabe cyclomatic complexity < 10** (`C901`, `max-complexity = 9`), **≤ 9 branches** (`PLR0912`), **≤ 6 returns** (`PLR0911`), **control-flow nesting depth ≤ 3** (`elif`-aware), and **loop nesting depth ≤ 2**. Keep orchestrators thin (20–35 lines delegating to named phase helpers), flatten nesting with guard clauses/early returns, replace > 3-branch `if/elif` chains with dispatch maps, bundle sprawling arguments into frozen Pydantic dataclasses, and avoid over-fragmenting into trivial 1-line pass-throughs. Automated by `ruff check` and `scripts/check_function_complexity.py`. |
 | PY-4b | **Zero magic numbers & strings**: magic numbers (thresholds, weights, multipliers, timeouts, ports, window sizes) and literal magic strings must be moved to function arguments with documented default values or named constants with explanatory comments. |
 | PY-4c | **OOP & Design Principles**: (1) **Dependency injection over singletons**: inject collaborating services, pools, token providers, and configs explicitly via constructors/parameters rather than global singletons or ambient state. (2) **Composition over inheritance**: prefer composition (`typing.Protocol`, delegates) over deep inheritance hierarchies; inherit only when extending framework classes (e.g. `PythonModel`, `StreamingQueryListener`). (3) **Prototypes over factory methods**: prefer prototype cloning/copying (`dataclasses.replace`, `.clone()`, prototype instances) over complex factory classes/methods when generating configured variants. (4) **Factory method discipline**: use factory methods only where strictly required (e.g. polymorphic dispatch based on runtime configuration strings or deserializing dynamic payloads). (5) **Pydantic dataclasses**: prefer Pydantic dataclasses (`from pydantic.dataclasses import dataclass`) over standard dataclasses where runtime validation, type coercion, or data contract enforcement is beneficial. (6) **Small methods & properties**: keep methods and properties small (ideally 5–25 lines) with single logical responsibility; properties must be fast, side-effect-free accessors. |
 | PY-5 | **Purity & immutability**: no hidden global state; no module-level mutable caches without a lock and a documented eviction policy; no mutation of inputs. |
@@ -140,7 +141,7 @@ Each area is scored 1–5:
 | ST-4 | `transformWithState`: declare TTL semantics explicitly (TTL is write-time based — seeding state with *event* time can over-extend); use typed state (`ValueState` with a schema), bounded `MapState`, RocksDB provider, and test `handleInitialState`/timers. |
 | ST-5 | Late/unknown/invalid records go to a **quarantine** table with a reason code; they are never silently dropped. |
 | ST-6 | Streaming jobs set `max_retries: -1`/restart policy (or `continuous`), health rules (`STREAMING_BACKLOG_*`), notifications, timeouts, and `run_as` a service principal. |
-| ST-7 | SDP: `from pyspark import pipelines as dp`; no manual checkpoints; table registration code must not swallow exceptions (catch `ImportError` only); `schema:` (not deprecated `target:`); expectations declared; `dry-run`/`bundle validate` in CI. |
+| ST-7 | SDP: `from pyspark import pipelines as dp`; no manual checkpoints; table registration code must not swallow exceptions (catch `ImportError` only); `schema:` (not deprecated `target:`); set `root_path: "${workspace.file_path}"` (and `environment.dependencies` for third-party packages/wheels) for Python imports instead of mutating `sys.path` or passing custom `bundle_files_root` Spark confs; expectations declared; `dry-run`/`bundle validate` in CI. |
 | ST-8 | Choose engine by SLA: Enzyme MV for incremental SQL; streaming table for managed CDC; Structured Streaming for custom state or sub-second RTM (`trigger(realTime=…)`, Photon off, fixed-size cluster). |
 | ST-9 | Bad-input timestamps must **fail the row/batch** or be quarantined — never replaced by `now()`. |
 
@@ -222,6 +223,7 @@ Each area is scored 1–5:
 - [ ] No swallowed exceptions or silent fallbacks (PY-2, ST-9, DB-8)
 - [ ] New writes are idempotent and version-guarded (ST-2, SP-6)
 - [ ] Explicit schemas for new DataFrames/tables (SP-3)
+- [ ] Function length ≤ 70 lines, CC < 10, nesting ≤ 3, loop depth ≤ 2; Ruff + `check_function_complexity.py` green (PY-4a)
 - [ ] Complexity noted for joins/windows (SP-5, §11)
 - [ ] Tests added: fixtures, parametrize with ids, `mocker`; regression test for fixes (TS-2…TS-8)
 - [ ] Docs/ARCHITECTURE updated; docstrings present (PY-12)

@@ -49,6 +49,9 @@ def test_run_train_similarity_and_ranker_wires_visual_sim_and_telemetry(
     fake_spark = mocker.MagicMock()
 
     products_df = mocker.MagicMock(spec=DataFrame, name="dim_products_df")
+    products_df.collect.return_value = []
+    users_df = mocker.MagicMock(spec=DataFrame, name="dim_users_df")
+    users_df.collect.return_value = []
     silver_events_df = mocker.MagicMock(spec=DataFrame, name="silver_events_df")
     user_seed_df = mocker.MagicMock(spec=DataFrame, name="user_seed_df")
     user_seed_df.collect.return_value = []
@@ -59,6 +62,7 @@ def test_run_train_similarity_and_ranker_wires_visual_sim_and_telemetry(
 
     table_map = {
         config.dim_products_fqn: products_df,
+        config.dim_users_fqn: users_df,
         config.table_fqn(config.silver_schema, config.silver_events_table): silver_events_df,
         config.table_fqn(config.silver_schema, config.initial_state_seed_view): user_seed_df,
     }
@@ -122,6 +126,10 @@ def test_run_train_similarity_and_ranker_wires_visual_sim_and_telemetry(
         "src.python.pipelines.train_similarity_and_ranker.seed_lakebase_initial_state",
         return_value=0,
     )
+    sync_dims_spy = mocker.patch(
+        "src.python.pipelines.train_similarity_and_ranker.sync_dimensions_to_lakebase",
+        return_value=(0, 0),
+    )
 
     outcome = train_similarity_and_ranker.run_train_similarity_and_ranker(
         spark=fake_spark,
@@ -148,8 +156,10 @@ def test_run_train_similarity_and_ranker_wires_visual_sim_and_telemetry(
     ]
     if lakebase_host:
         warm_seed_spy.assert_called_once()
+        sync_dims_spy.assert_called_once()
     else:
         warm_seed_spy.assert_not_called()
+        sync_dims_spy.assert_not_called()
 
 
 def test_train_similarity_and_ranker_cli_invokes_orchestrator(
