@@ -1,0 +1,33 @@
+command:
+  - "gunicorn"
+  - "app:create_server()"
+  - "-w"
+  - "1"
+  - "--threads"
+  - "8"
+  - "-b"
+  - "0.0.0.0:8000"
+
+env:
+  # Enforce fail-closed Databricks Workspace user authentication via X-Forwarded-Email / X-Forwarded-User headers.
+  - name: REQUIRE_DATABRICKS_USER_AUTH
+    value: "true"
+  # Read-only by default across all environments; override explicitly in dev runtime configuration only.
+  - name: ENABLE_TEST_EVENT_TRIGGER
+    value: "false"
+  # Never fall back to in-memory mock data in Databricks Apps; fail closed if PGHOST is unbound.
+  - name: USE_MOCK_BACKEND
+    value: "false"
+  # Enforce TLS encryption for Lakebase Autoscaling Postgres connections.
+  - name: PGSSLMODE
+    value: "require"
+  - name: PGDATABASE
+    value: "databricks_postgres"
+  # Lakebase Autoscaling postgres resource auto-injects PGHOST/PGPORT/PGUSER/PGDATABASE;
+  # valueFrom: "database" resolves to the Lakebase endpoint path used for Postgres JWT credential minting.
+  - name: ENDPOINT_NAME
+    valueFrom: "database"
+  - name: PRODUCT_IMAGES_VOLUME_PATH
+    valueFrom: "product-images-volume"
+  - name: ZEROBUS_TARGET_TABLE
+    valueFrom: "zerobus-events-table"

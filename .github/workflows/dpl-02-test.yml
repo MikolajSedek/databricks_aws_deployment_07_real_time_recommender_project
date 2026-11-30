@@ -1,0 +1,111 @@
+name: PySpark, MLflow 3 & Streaming Unit Tests
+
+on:
+  workflow_call:
+    inputs:
+      python_version:
+        description: 'Python version (>= 3.11)'
+        type: string
+        required: false
+        default: '3.12'
+      java_version:
+        description: 'Java JDK version for local PySpark JVM execution'
+        type: string
+        required: false
+        default: '17'
+      min_branch_coverage:
+        description: 'Minimum required branch coverage percentage for src/python'
+        type: string
+        required: false
+        default: '85'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: PySpark, MLflow 3, Streaming & WebUI Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Java JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ inputs.java_version }}
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+          enable-cache: true
+          cache-dependency-glob: 'uv.lock'
+
+      - name: Install Python Test & App Dependencies
+        run: uv sync --frozen --extra app --extra dev
+
+      - name: Verify Wheel Build & databricks.yml Filename Parity
+        run: |
+          uv build --wheel
+          uv run python -c "
+          from pathlib import Path
+          import tomllib
+          meta = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']
+          expected = f\"{meta['name']}-{meta['version']}-py3-none-any.whl\"
+          assert (Path('dist') / expected).is_file(), f'Missing wheel {expected}'
+          assert expected in Path('databricks.yml').read_text(encoding='utf-8'), f'{expected} missing from databricks.yml'
+          print(f'Verified wheel parity: {expected}')
+          "
+
+      - name: Verify Databricks App Isolated Import Smoke Test
+        run: |
+          uv run python -c "
+          import sys
+          from pathlib import Path
+          repo_root = Path.cwd().resolve()
+          webui_dir = str((repo_root / 'src/apps/recommender_webui').resolve())
+          sys.path = [webui_dir] + [p for p in sys.path if p and Path(p).resolve() != repo_root]
+          class _BlockRepoSrc:
+              def find_spec(self, fullname, path=None, target=None):
+                  if fullname == 'src' or fullname.startswith('src.'):
+                      raise ModuleNotFoundError(f'Blocked repo import: {fullname}')
+                  return None
+          sys.meta_path.insert(0, _BlockRepoSrc())
+          import auth, backend, models, runtime_clients, app
+          assert callable(app.create_dash_app)
+          assert callable(app.create_server)
+          assert not any(m == 'src' or m.startswith('src.') for m in sys.modules)
+          print('Databricks App isolated import smoke test passed')
+          "
+
+      - name: Run Parallel Pytest Suite with Branch Coverage
+        run: |
+          uv run pytest -v \
+            -n 4 --dist=loadgroup \
+            --strict-markers \
+            --cov=src/python \
+            --cov-branch \
+            --cov-fail-under=${{ inputs.min_branch_coverage }} \
+            --cov-report=term-missing \
+            --cov-report=xml:coverage.xml \
+            tests/
+
+      - name: Upload Coverage Artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recommender-test-coverage
+          path: coverage.xml
+          retention-days: 7
+
+      - name: Publish Test & Coverage Job Summary
+        if: always()
+        run: |
+          echo "### PySpark, MLflow 3 & Streaming Unit Tests" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Java Runtime**: Eclipse Temurin JDK \`${{ inputs.java_version }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Python Runtime**: \`${{ inputs.python_version }}\` via \`uv\` lockfile" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Wheel Build Parity**: \`dist/*.whl\` verified against \`databricks.yml\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Databricks App Isolation**: Verified standalone \`src/apps/recommender_webui\` import" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Coverage Gate**: Branch coverage >= \`${{ inputs.min_branch_coverage }}%\`" >> "$GITHUB_STEP_SUMMARY"

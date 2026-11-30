@@ -1,0 +1,72 @@
+name: CI/CD - Dev Environment
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      auto_deploy:
+        description: 'Deploy bundle to dev after CI passes (requires dev environment approval if configured)'
+        required: false
+        type: boolean
+        default: true
+      deploy_app:
+        description: 'Also redeploy recommender-webui-dev Databricks App source'
+        required: false
+        type: boolean
+        default: false
+      run_bootstrap_job:
+        description: 'Also execute recommender_batch_bootstrap_and_train after deploy'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  precommit:
+    name: Step 0 - Quality, Complexity & Security
+    uses: ./.github/workflows/dpl-01-precommit.yml
+    with:
+      python_version: '3.12'
+
+  test:
+    name: Step 1 - PySpark, MLflow 3 & Streaming Tests
+    needs: [precommit]
+    uses: ./.github/workflows/dpl-02-test.yml
+    with:
+      python_version: '3.12'
+      java_version: '17'
+      min_branch_coverage: '85'
+
+  validate-dev:
+    name: Step 2a - Bundle Validate (PR / Feature Branch)
+    needs: [test]
+    if: github.ref != 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.auto_deploy == true)
+    uses: ./.github/workflows/dpl-03-deploy.yml
+    secrets: inherit  # pragma: allowlist secret
+    with:
+      target: 'dev'
+      environment: 'dev'
+      dry_run: true
+
+  deploy-dev:
+    name: Step 2b - Bundle Deploy (dev)
+    needs: [test]
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.auto_deploy == true)
+    uses: ./.github/workflows/dpl-03-deploy.yml
+    secrets: inherit  # pragma: allowlist secret
+    with:
+      target: 'dev'
+      environment: 'dev'
+      dry_run: false
+      deploy_app: ${{ inputs.deploy_app || false }}
+      run_bootstrap_job: ${{ inputs.run_bootstrap_job || false }}
