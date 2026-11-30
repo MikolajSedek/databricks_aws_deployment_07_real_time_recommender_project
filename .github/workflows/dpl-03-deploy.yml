@@ -1,79 +1,129 @@
-name: Databricks Bundle Validate & Deploy
+name: Databricks Asset Bundle Validate & Deploy (Dev Only)
 
 on:
   workflow_call:
     inputs:
       target:
-        description: 'Databricks bundle target environment (e.g. dev, prod)'
+        description: 'Databricks bundle target environment (restricted to dev)'
         type: string
         required: false
         default: 'dev'
       environment:
-        description: 'Target GitHub Environment name for approvals'
+        description: 'GitHub Environment name providing secrets and approval gates (restricted to dev)'
         type: string
         required: false
         default: 'dev'
+      dry_run:
+        description: 'Validate bundle schema without deploying resources'
+        type: boolean
+        required: false
+        default: false
+      deploy_app:
+        description: 'Trigger Databricks App source deployment after bundle deploy'
+        type: boolean
+        required: false
+        default: false
+      run_bootstrap_job:
+        description: 'Trigger recommender_batch_bootstrap_and_train after bundle deploy'
+        type: boolean
+        required: false
+        default: false
       databricks_cli_version:
-        description: 'Databricks CLI version'
+        description: 'Databricks CLI version (latest or semver pin)'
         type: string
         required: false
         default: 'latest'
+      python_version:
+        description: 'Python version used to build the Python wheel artifact'
+        type: string
+        required: false
+        default: '3.12'
 
 permissions:
   contents: read
   id-token: write
-  pull-requests: write
 
 jobs:
   deploy:
-    name: Databricks Bundle Validate & Deploy
+    name: Bundle ${{ inputs.dry_run && 'Validate' || 'Deploy' }} (dev)
     runs-on: ubuntu-latest
-    environment: ${{ inputs.environment }}
+    environment: dev
+    concurrency:
+      group: databricks-bundle-dev-${{ inputs.dry_run && 'validate' || 'deploy' }}
+      cancel-in-progress: ${{ inputs.dry_run }}
     env:
-      # Databricks OAuth Service Principal and Host Authentication (injected exclusively from GitHub Actions Secrets)
+      # Databricks OAuth M2M Service Principal credentials injected strictly from GitHub 'dev' Environment Secrets.
       DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
       DATABRICKS_ACCOUNT_ID: ${{ secrets.DATABRICKS_ACCOUNT_ID }}
       DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID || secrets.DATABRICKS_SERVICE_PRINCIPAL_ID }}
       DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET || secrets.DATABRICKS_SERVICE_PRINCIPAL_SECRET }}
-      DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+      # Optional non-secret bundle variable overrides from GitHub 'dev' Environment Variables / Secrets.
+      BUNDLE_VAR_deploy_service_principal_id: ${{ vars.DEPLOY_SERVICE_PRINCIPAL_ID || secrets.DATABRICKS_CLIENT_ID || secrets.DATABRICKS_SERVICE_PRINCIPAL_ID }}
+      BUNDLE_VAR_zerobus_server_endpoint: ${{ vars.ZEROBUS_SERVER_ENDPOINT }}
+      BUNDLE_VAR_trace_warehouse_id: ${{ vars.TRACE_WAREHOUSE_ID }}
+      BUNDLE_VAR_lakebase_host: ${{ vars.LAKEBASE_HOST }}
+      BUNDLE_VAR_streaming_pause_status: ${{ vars.STREAMING_PAUSE_STATUS }}
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v7
+      - name: Enforce Dev-Only Deployment Guard
+        run: |
+          if [ "${{ inputs.target }}" != "dev" ] || [ "${{ inputs.environment }}" != "dev" ]; then
+            echo "::error::GitHub Actions deployment is strictly restricted to the 'dev' environment."
+            exit 1
+          fi
 
-      # Setup uv using official Astral GitHub action with lockfile caching
-      # uv is required by Databricks CLI to build the Python wheel package (artifacts.default.build)
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Verify Required Databricks Secrets Are Configured
+        run: |
+          if [ -z "${DATABRICKS_HOST}" ]; then
+            echo "::error::Missing required GitHub secret DATABRICKS_HOST in environment 'dev'."
+            exit 1
+          fi
+          if [ -z "${DATABRICKS_CLIENT_ID}" ] || [ -z "${DATABRICKS_CLIENT_SECRET}" ]; then
+            echo "::error::Missing Databricks OAuth M2M secrets (DATABRICKS_CLIENT_ID / DATABRICKS_CLIENT_SECRET)."
+            exit 1
+          fi
+
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v5
         with:
+          python-version: ${{ inputs.python_version }}
           enable-cache: true
           cache-dependency-glob: 'uv.lock'
 
-      # Install project dependencies with uv including dev extras
-      - name: Install dependencies with uv
-        run: uv sync --frozen --all-extras
-
-      # Setup Databricks CLI using official Databricks action
       - name: Setup Databricks CLI
         uses: databricks/setup-cli@main
         with:
           version: ${{ inputs.databricks_cli_version == 'latest' && '' || inputs.databricks_cli_version }}
 
-      # Validate Databricks Asset Bundle schema, variables, and resources
-      - name: Databricks Bundle Validate
-        run: |
-          databricks bundle validate --target ${{ inputs.target }}
+      - name: Validate Databricks Asset Bundle (dev)
+        run: databricks bundle validate --target dev
 
-      # Deploy bundle resources (MLflow 3 & XGBoost Databricks Workflow and wheel artifact)
-      - name: Databricks Bundle Deploy
-        run: |
-          databricks bundle deploy --target ${{ inputs.target }}
+      - name: Deploy Databricks Asset Bundle (dev)
+        if: ${{ !inputs.dry_run }}
+        run: databricks bundle deploy --target dev
 
-      # Publish deployment summary to GitHub Job Summary
-      - name: Add Deployment Summary to Job Summary
+      - name: Deploy Databricks App Source (Optional)
+        if: ${{ !inputs.dry_run && inputs.deploy_app }}
+        run: |
+          databricks bundle run recommender_webui_app --target dev || \
+            databricks apps deploy "recommender-webui-dev" \
+              --source-code-path "./src/apps/recommender_webui"
+
+      - name: Run Batch Bootstrap & Ranker Training Workflow (Optional)
+        if: ${{ !inputs.dry_run && inputs.run_bootstrap_job }}
+        run: databricks bundle run recommender_batch_bootstrap_and_train --target dev
+
+      - name: Publish Deployment Job Summary
         if: always()
         run: |
-          echo "### Databricks Asset Bundle Deployment (\`${{ inputs.target }}\`)" >> $GITHUB_STEP_SUMMARY
-          echo "- **Workspace Host**: \`${{ env.DATABRICKS_HOST }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Bundle Target**: \`${{ inputs.target }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Wheel Artifact Build**: Executed via \`uv build --wheel\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **End-to-End MLflow 3 & XGBoost Workflow Job**: \`[${{ inputs.target }}] End-to-End MLflow 3 & XGBoost Experimentation Workflow\` deployed" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "### Databricks Asset Bundle ${{ inputs.dry_run && 'Validation' || 'Deployment' }} (\`dev\`)"
+            echo "- **GitHub Environment**: \`dev\`"
+            echo "- **Bundle Target**: \`dev\`"
+            echo "- **Mode**: \`${{ inputs.dry_run && 'Dry-Run Validate Only' || 'Validate + Deploy' }}\`"
+            echo "- **Resources**: Lakebase Postgres, UC Volumes, Silver SDP, Batch Train, Visual Refresh, Zerobus 10M Producer, Streaming, Dash App"
+            echo "- **App Source Deployed**: \`${{ inputs.deploy_app }}\`"
+            echo "- **Bootstrap Workflow Executed**: \`${{ inputs.run_bootstrap_job }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

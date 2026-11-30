@@ -14,6 +14,8 @@ from loguru import logger
 DEFAULT_LAKEBASE_PROJECT_ID: str = "recommender-oltp-dev"
 DEFAULT_LAKEBASE_BRANCH_ID: str = "production"
 DEFAULT_LAKEBASE_ENDPOINT_ID: str = "primary"
+DEFAULT_LAKEBASE_SSLMODE: str = "require"
+_POSTGRES_CREDENTIALS_API_PATH: str = "/api/2.0/postgres/credentials"
 
 
 def _default_databricks_bearer_fetcher() -> str:
@@ -52,6 +54,85 @@ def _normalize_lakebase_endpoint_ref(raw_ref: str) -> str:
             f"Invalid Lakebase endpoint reference '{raw_ref}'. Expected '<project-id>.<branch-id>.<endpoint-id>'."
         )
     return ".".join(segments)
+
+
+def _format_endpoint_resource_name(raw_ref: str) -> str:
+    """Convert a dotted or resource-path Lakebase reference to `projects/<p>/branches/<b>/endpoints/<e>`."""
+    dotted = _normalize_lakebase_endpoint_ref(raw_ref)
+    if not dotted:
+        return ""
+    project_id, branch_id, endpoint_id = dotted.split(".")
+    return f"projects/{project_id}/branches/{branch_id}/endpoints/{endpoint_id}"
+
+
+def _resolve_optional_endpoint_resource_name(
+    endpoint_resource_name: str | None = None,
+    project_id: str | None = None,
+    branch_id: str | None = None,
+    endpoint_id: str | None = None,
+) -> str:
+    """Resolve an optional Lakebase endpoint resource path without triggering remote API discovery."""
+    explicit_or_env = (
+        _resolve_env_value(endpoint_resource_name, "LAKEBASE_ENDPOINT_PATH")
+        or _resolve_env_value(None, "LAKEBASE_ENDPOINT_REF")
+    )
+    if explicit_or_env:
+        return _format_endpoint_resource_name(explicit_or_env)
+
+    resolved_project = _resolve_env_value(project_id, "LAKEBASE_PROJECT_ID")
+    if not resolved_project:
+        return ""
+    resolved_branch = _resolve_env_value(branch_id, "LAKEBASE_BRANCH_ID", DEFAULT_LAKEBASE_BRANCH_ID)
+    resolved_endpoint = _resolve_env_value(endpoint_id, "LAKEBASE_ENDPOINT_ID", DEFAULT_LAKEBASE_ENDPOINT_ID)
+    return f"projects/{resolved_project}/branches/{resolved_branch}/endpoints/{resolved_endpoint}"
+
+
+def _fetch_lakebase_database_credential(endpoint_resource_name: str) -> str:
+    """Mint a Postgres-scoped Lakebase Autoscaling OAuth JWT via SDK or REST API."""
+    from databricks.sdk import WorkspaceClient
+
+    client = WorkspaceClient()
+    postgres_api = getattr(client, "postgres", None)
+    if postgres_api is not None and hasattr(postgres_api, "generate_database_credential"):
+        cred = postgres_api.generate_database_credential(endpoint=endpoint_resource_name)
+        return str(getattr(cred, "token", "") or "").strip()
+
+    response = client.api_client.do(
+        "POST",
+        _POSTGRES_CREDENTIALS_API_PATH,
+        body={"endpoint": endpoint_resource_name},
+    )
+    if isinstance(response, dict):
+        return str(response.get("token", "") or "").strip()
+    return ""
+
+
+def _resolve_workspace_current_user() -> str:
+    """Resolve the active Databricks principal username (SP Application ID on `run_as` jobs or user email)."""
+    try:
+        from databricks.sdk import WorkspaceClient
+
+        current = WorkspaceClient().current_user.me()
+        return str(getattr(current, "user_name", "") or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not resolve active Databricks identity via WorkspaceClient: {}", exc)
+        return ""
+
+
+def resolve_lakebase_db_user(db_user: str | None = None) -> str:
+    """Resolve Lakebase Postgres role identity from arg, PGUSER, DATABRICKS_CLIENT_ID, or WorkspaceClient."""
+    explicit_or_env = (db_user or os.environ.get("PGUSER") or os.environ.get("DATABRICKS_CLIENT_ID") or "").strip()
+    if explicit_or_env:
+        return explicit_or_env
+
+    sdk_user = _resolve_workspace_current_user()
+    if sdk_user:
+        logger.debug("Resolved Lakebase Postgres identity via WorkspaceClient: '{}'", sdk_user)
+        return sdk_user
+
+    raise ValueError(
+        "Lakebase Postgres database identity is required via db_user, PGUSER, or DATABRICKS_CLIENT_ID."
+    )
 
 
 def _list_lakebase_endpoints(project_id: str, branch_id: str) -> list[Any]:
@@ -167,9 +248,38 @@ class LakebaseTokenProvider:
     refresh_interval_seconds: int = 45 * 60
     token_fetcher: Callable[[], str] | None = None
     clock: Callable[[], float] = time.monotonic
+    endpoint_resource_name: str | None = None
+    project_id: str | None = None
+    branch_id: str = DEFAULT_LAKEBASE_BRANCH_ID
+    endpoint_id: str = DEFAULT_LAKEBASE_ENDPOINT_ID
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _cached_bearer: str | None = field(default=None, init=False, repr=False)
     _expires_at: float = field(default=0.0, init=False, repr=False)
+
+    def _fetch_fresh_bearer(self) -> str:
+        """Mint a fresh Lakebase database credential when an endpoint is configured, else fallback to SDK OAuth."""
+        if self.token_fetcher is not None:
+            return self.token_fetcher().strip()
+
+        ep_path = _resolve_optional_endpoint_resource_name(
+            endpoint_resource_name=self.endpoint_resource_name,
+            project_id=self.project_id,
+            branch_id=self.branch_id,
+            endpoint_id=self.endpoint_id,
+        )
+        if ep_path:
+            try:
+                pg_token = _fetch_lakebase_database_credential(ep_path)
+                if pg_token:
+                    return pg_token
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Lakebase database credential generation failed for '{}'; falling back to SDK OAuth: {}",
+                    ep_path,
+                    exc,
+                )
+
+        return _default_databricks_bearer_fetcher().strip()
 
     def get_oauth_bearer(self, *, force_refresh: bool = False) -> str:
         """Return a valid Databricks OAuth bearer value, refreshing transparently after 45 minutes."""
@@ -178,8 +288,7 @@ class LakebaseTokenProvider:
             if not force_refresh and self._cached_bearer and now < self._expires_at:
                 return self._cached_bearer
 
-            fetcher = self.token_fetcher or _default_databricks_bearer_fetcher
-            fresh_bearer = fetcher().strip()
+            fresh_bearer = self._fetch_fresh_bearer()
             if not fresh_bearer:
                 raise RuntimeError("Fetched empty OAuth bearer token for Lakebase Postgres.")
 

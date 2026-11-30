@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -18,6 +19,7 @@ _CHANNEL_WEIGHTS: tuple[float, ...] = (0.38, 0.34, 0.28)
 _POST_PURCHASE_CROSS_SELL_PROB: float = 0.48
 _PRIMARY_SUBCAT_ROLL_CUTOFF: float = 0.75
 _COMPLEMENTARY_SUBCAT_ROLL_CUTOFF: float = 0.95
+_SECONDS_PER_DAY: int = 86_400
 
 # Simulation transition probabilities and dwell second defaults with clear rationale
 DEFAULT_PROB_SEARCH: float = 0.72  # Probability that user begins session with explicit search
@@ -539,6 +541,8 @@ def iterate_live_session_events(
     rng = random.Random(seed)  # noqa: S311
     products_by_subcat = _index_products_by_subcategory(products)
     last_purchased_by_user: dict[str, str] = {}
+    cached_day = -1
+    cached_date_str = ""
 
     while True:
         user = rng.choice(users)
@@ -554,7 +558,11 @@ def iterate_live_session_events(
         if bought_subcat is not None:
             last_purchased_by_user[user_id] = bought_subcat
         for evt in session_events:
-            live_now = datetime.now(UTC)
-            evt["event_timestamp_ms"] = int(live_now.timestamp() * 1000)
-            evt["event_date"] = live_now.strftime("%Y-%m-%d")
+            now_ms = time.time_ns() // 1_000_000
+            epoch_day = (now_ms // 1000) // _SECONDS_PER_DAY
+            if epoch_day != cached_day:
+                cached_day = epoch_day
+                cached_date_str = datetime.fromtimestamp(now_ms / 1000.0, tz=UTC).strftime("%Y-%m-%d")
+            evt["event_timestamp_ms"] = now_ms
+            evt["event_date"] = cached_date_str
             yield evt

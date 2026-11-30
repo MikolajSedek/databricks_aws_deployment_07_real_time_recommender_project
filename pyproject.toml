@@ -12,8 +12,8 @@ requires-python = ">=3.11"
 dependencies = [
     "click>=8.1.7,<9.0.0",
     "databricks-sdk>=0.40.0",
+    "databricks-zerobus-ingest-sdk>=1.11.0",
     "lightgbm>=4.5.0,<5.0.0",
-    "logbar>=0.4.16,<1.0.0",
     "loguru>=0.7.2,<1.0.0",
     "matplotlib>=3.9.0,<4.0.0",
     "mlflow>=3.5.1,<4.0.0",
@@ -35,7 +35,6 @@ app = [
     "databricks-sdk>=0.40.0",
     "flask>=3.0.0",
     "gunicorn>=23.0.0",
-    "logbar>=0.4.16,<1.0.0",
     "loguru>=0.7.2,<1.0.0",
     "psycopg[binary,pool]>=3.2.0,<4.0.0",
 ]
@@ -50,6 +49,7 @@ dev = [
     "codespell>=2.4.0",
     "detect-secrets>=1.5.0",
     "interrogate>=1.7.0",
+    "logbar>=0.4.16,<1.0.0",
     "mypy>=1.14.0",
     "pandas-stubs~=2.3.3",
     "pre-commit>=4.0.0",

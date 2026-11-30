@@ -10,6 +10,7 @@ from pytest_mock import MockerFixture
 from src.python.modules.utils.lakebase_auth import (
     LakebaseTokenProvider,
     _default_databricks_bearer_fetcher,
+    resolve_lakebase_db_user,
     resolve_lakebase_endpoint_ref,
     resolve_lakebase_host,
 )
@@ -61,6 +62,51 @@ def test_lakebase_token_provider_rejects_empty_bearer(fake_clock: list[float]) -
     )
     with pytest.raises(RuntimeError, match="empty OAuth bearer"):
         provider.get_oauth_bearer()
+
+
+def test_lakebase_token_provider_generates_database_credential_for_project(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    fake_clock: list[float],
+) -> None:
+    """Verify LakebaseTokenProvider mints Postgres-scoped credentials via WorkspaceClient when project_id is set."""
+    for env_key in ("LAKEBASE_ENDPOINT_PATH", "LAKEBASE_ENDPOINT_REF", "LAKEBASE_PROJECT_ID"):
+        monkeypatch.delenv(env_key, raising=False)
+
+    fake_ws = mocker.MagicMock()
+    fake_ws.postgres.generate_database_credential.return_value = SimpleNamespace(token="pg-scoped-jwt")
+    mocker.patch("databricks.sdk.WorkspaceClient", return_value=fake_ws)
+
+    provider = LakebaseTokenProvider(
+        project_id="recommender-oltp-dev",
+        branch_id="production",
+        endpoint_id="primary",
+        clock=lambda: fake_clock[0],
+    )
+    assert provider.get_oauth_bearer() == "pg-scoped-jwt"
+    fake_ws.postgres.generate_database_credential.assert_called_once_with(
+        endpoint="projects/recommender-oltp-dev/branches/production/endpoints/primary"
+    )
+
+
+def test_resolve_lakebase_db_user_precedence_and_sdk_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    """Verify DB identity resolves from explicit arg, PGUSER, DATABRICKS_CLIENT_ID, or WorkspaceClient."""
+    monkeypatch.delenv("PGUSER", raising=False)
+    monkeypatch.delenv("DATABRICKS_CLIENT_ID", raising=False)
+
+    assert resolve_lakebase_db_user("explicit-sp") == "explicit-sp"
+
+    fake_ws = mocker.MagicMock()
+    fake_ws.current_user.me.return_value = SimpleNamespace(user_name="sp-from-sdk")
+    mocker.patch("databricks.sdk.WorkspaceClient", return_value=fake_ws)
+    assert resolve_lakebase_db_user() == "sp-from-sdk"
+
+    fake_ws.current_user.me.side_effect = RuntimeError("unauthenticated")
+    with pytest.raises(ValueError, match="db_user, PGUSER, or DATABRICKS_CLIENT_ID"):
+        resolve_lakebase_db_user()
 
 
 @pytest.mark.parametrize(

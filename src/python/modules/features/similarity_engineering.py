@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from loguru import logger
 from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql import functions as F
 
@@ -16,6 +15,9 @@ from src.python.modules.utils.config import (
     PRICE_CATEGORY_MID_MAX_USD,
     PRICE_CATEGORY_PREMIUM_MAX_USD,
 )
+from src.python.modules.utils.logging_compat import get_compat_logger
+
+logger = get_compat_logger(__name__)
 
 # Time constants
 DEFAULT_SECONDS_PER_DAY: float = 86400.0

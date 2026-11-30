@@ -18,6 +18,7 @@ from models import CarouselRecommendation, UserEventCard, UserProfile, UserRealt
 from runtime_clients import (
     VALID_EVENT_TYPES,
     AppLakebaseTokenProvider,
+    AppVolumeFileReader,
     escape_like_pattern,
     publish_zerobus_test_event,
     render_app_fallback_svg,
@@ -30,6 +31,8 @@ _MIN_STATEMENT_TIMEOUT_MS: int = 1_000
 _DEFAULT_IMAGE_CACHE_ENTRIES: int = 512
 _DEFAULT_POOL_MAX_LIFETIME_SEC: int = 40 * 60
 _RECENT_EVENTS_LIMIT: int = 20
+_DEFAULT_PG_SSLMODE: str = "require"
+_PRODUCT_IMAGE_URL_VERSION: str = "2"
 
 _SELECT_SNAPSHOTS_SQL = """
 SELECT r.user_id, r.carousel_version, r.updated_at, r.excluded_counts, r.top_10_carousel,
@@ -157,6 +160,9 @@ def normalize_uc_volume_path(raw_path: str) -> str:
     cleaned = raw_path.strip()
     if not cleaned:
         return ""
+    if cleaned.lower().startswith("dbfs:/"):
+        cleaned = cleaned[5:]
+    cleaned = cleaned.rstrip("/") or cleaned
     if cleaned.startswith("/") or ":\\" in cleaned or ":/" in cleaned:
         return cleaned
     parts = [part.strip() for part in cleaned.split(".") if part.strip()]
@@ -166,9 +172,9 @@ def normalize_uc_volume_path(raw_path: str) -> str:
 
 
 def _resolve_sslmode(sslmode: str | None) -> str:
-    """Resolve Postgres TLS sslmode, defaulting to strict `verify-full`."""
-    raw = sslmode if sslmode is not None else os.getenv("PGSSLMODE", "verify-full")
-    return raw.strip() or "verify-full"
+    """Resolve Postgres TLS sslmode, defaulting to `require` for Lakebase Autoscaling."""
+    raw = sslmode if sslmode is not None else os.getenv("PGSSLMODE", _DEFAULT_PG_SSLMODE)
+    return raw.strip() or _DEFAULT_PG_SSLMODE
 
 
 def _str_field(item: dict[str, Any], key: str, default: str = "") -> str:
@@ -183,22 +189,69 @@ def _float_field(item: dict[str, Any], key: str, default: float = 0.0) -> float:
     return float(raw) if raw else default
 
 
+def _try_load_local_image(volume_dir: Path, safe_id: str) -> tuple[bytes, str, str] | None:
+    """Read `<safe_id>.webp` or `<safe_id>.svg` from local/FUSE disk when present."""
+    for ext, mime_type in ((".webp", "image/webp"), (".svg", "image/svg+xml")):
+        candidate = volume_dir / f"{safe_id}{ext}"
+        if candidate.is_file():
+            data = candidate.read_bytes()
+            return data, mime_type, _compute_etag(data)
+    return None
+
+
+def _try_load_remote_volume_image(
+    volume_posix: str,
+    safe_id: str,
+    volume_file_reader: Callable[[str], bytes | None] | None,
+) -> tuple[bytes, str, str] | None:
+    """Download `<safe_id>.webp` or `<safe_id>.svg` from UC Volume via Databricks SDK Files API."""
+    if volume_file_reader is None or not volume_posix.startswith("/Volumes/"):
+        return None
+    for ext, mime_type in ((".webp", "image/webp"), (".svg", "image/svg+xml")):
+        data = volume_file_reader(f"{volume_posix}/{safe_id}{ext}")
+        if data:
+            return data, mime_type, _compute_etag(data)
+    return None
+
+
 def _load_image_from_dir(volume_dir: Path, product_id: str, fallback_svg_fn: Any) -> tuple[bytes, str, str]:
-    """Read `<product_id>.webp` or `<product_id>.svg` from disk, else synthesize deterministic SVG."""
+    """Read `<product_id>.webp` or `<product_id>.svg` from local disk, else synthesize deterministic SVG."""
     safe_id = Path(product_id).name
-    webp_path = volume_dir / f"{safe_id}.webp"
-    if webp_path.is_file():
-        data = webp_path.read_bytes()
-        return data, "image/webp", _compute_etag(data)
-
-    svg_path = volume_dir / f"{safe_id}.svg"
-    if svg_path.is_file():
-        data = svg_path.read_bytes()
-        return data, "image/svg+xml", _compute_etag(data)
-
-    logger.debug("Product image '{}' not found in '{}'; synthesizing fallback SVG.", safe_id, volume_dir)
+    local_hit = _try_load_local_image(volume_dir, safe_id)
+    if local_hit is not None:
+        return local_hit
     svg_bytes = fallback_svg_fn(safe_id).encode("utf-8")
     return svg_bytes, "image/svg+xml", _compute_etag(svg_bytes)
+
+
+def _load_image_from_volume(
+    volume_dir: Path,
+    volume_posix: str,
+    product_id: str,
+    fallback_svg_fn: Any,
+    volume_file_reader: Callable[[str], bytes | None] | None = None,
+) -> tuple[tuple[bytes, str, str], bool]:
+    """Load product thumbnail from local/FUSE disk or UC Volume Files API, else synthesize SVG.
+
+    Returns `((payload_bytes, mime_type, etag), is_fallback)` so transient failures are not cached forever.
+    """
+    safe_id = Path(product_id).name
+    local_hit = _try_load_local_image(volume_dir, safe_id)
+    if local_hit is not None:
+        return local_hit, False
+
+    remote_hit = _try_load_remote_volume_image(volume_posix, safe_id, volume_file_reader)
+    if remote_hit is not None:
+        return remote_hit, False
+
+    logger.warning(
+        "Product image '{}' unavailable from local dir '{}' and UC Volume '{}'; synthesizing fallback SVG.",
+        safe_id,
+        volume_dir,
+        volume_posix,
+    )
+    svg_bytes = fallback_svg_fn(safe_id).encode("utf-8")
+    return (svg_bytes, "image/svg+xml", _compute_etag(svg_bytes)), True
 
 
 def _parse_catalog_product_row(r: tuple[Any, ...]) -> dict[str, Any]:
@@ -247,7 +300,7 @@ def _parse_embedded_event_item(item: dict[str, Any], rank: int, fallback_ts: dat
         target_age_group=_str_field(item, "target_age_group", "ALL_ADULT"),
         unit_price_usd=_float_field(item, "unit_price_usd"),
         price_category=_str_field(item, "price_category", "MID_RANGE"),
-        image_url=f"/api/product-image/{pid}",
+        image_url=f"/api/product-image/{pid}?v={_PRODUCT_IMAGE_URL_VERSION}",
         event_type=_str_field(item, "event_type", "PRODUCT_CLICK"),
         event_points=_float_field(item, "event_points"),
         event_timestamp=_parse_event_timestamp(raw_ts, fallback_ts),
@@ -271,7 +324,7 @@ def _parse_user_event_row(row: tuple[Any, ...]) -> tuple[str, UserEventCard]:
         target_age_group=str(row[10] or "ALL_ADULT"),
         unit_price_usd=float(row[11] or 0.0),
         price_category=str(row[12] or "MID_RANGE"),
-        image_url=f"/api/product-image/{pid}",
+        image_url=f"/api/product-image/{pid}?v={_PRODUCT_IMAGE_URL_VERSION}",
         event_type=str(row[13]),
         event_points=float(row[14]),
         event_timestamp=row[15],
@@ -294,7 +347,7 @@ def _parse_carousel_item(item: dict[str, Any]) -> CarouselRecommendation:
         target_age_group=str(item.get("target_age_group", "ALL_ADULT")),
         unit_price_usd=float(item.get("unit_price_usd", 0.0)),
         price_category=str(item.get("price_category", "MID_RANGE")),
-        image_url=f"/api/product-image/{pid}",
+        image_url=f"/api/product-image/{pid}?v={_PRODUCT_IMAGE_URL_VERSION}",
         score=float(item.get("score", 0.0)),
         provenance_tier=str(item.get("provenance_tier", "P2P_LGBM")),
         explanation=str(item.get("explanation", "")),
@@ -362,6 +415,11 @@ def _build_zerobus_test_event_payload(
     return event_id, payload
 
 
+def _resolve_optional(value: Any | None, default_factory: Callable[[], Any]) -> Any:
+    """Return `value` when explicitly injected, otherwise instantiate via `default_factory`."""
+    return value if value is not None else default_factory()
+
+
 class LakebaseBackend:
     """Production Lakebase Postgres + UC Volume + Zerobus backend for Databricks Apps (zero `src.python` deps)."""
 
@@ -380,44 +438,48 @@ class LakebaseBackend:
         clock: Callable[[], datetime] | None = None,
         image_cache: _ThreadSafeImageCache | None = None,
         rate_limiter: _PerUserRateLimiter | None = None,
+        volume_file_reader: Callable[[str], bytes | None] | None = None,
     ) -> None:
-        """Initialize 45m OAuth-refreshing psycopg3 pool, image cache, and rate limiter."""
-        from psycopg_pool import ConnectionPool
-
+        """Initialize 45m OAuth-refreshing psycopg3 pool, UC Volume Files API reader, image cache, and rate limiter."""
         self._host = host
         self._database = database
         self._port = port
         normalized_vol = normalize_uc_volume_path(images_volume_path)
+        self._images_volume_posix = normalized_vol.rstrip("/")
         self._images_dir = Path(normalized_vol) if normalized_vol else Path("/Volumes/unset")
+        self._volume_file_reader = _resolve_optional(volume_file_reader, lambda: AppVolumeFileReader().read_bytes)
         self._target_events_table_fqn = target_events_table_fqn
-        self._token_provider = token_provider if token_provider is not None else AppLakebaseTokenProvider()
+        self._token_provider = _resolve_optional(token_provider, AppLakebaseTokenProvider)
         self._db_user = resolve_app_db_user(db_user)
         self._sslmode = _resolve_sslmode(sslmode)
         self._statement_timeout_ms = max(_MIN_STATEMENT_TIMEOUT_MS, int(statement_timeout_ms))
-        self._clock: Callable[[], datetime] = clock if clock is not None else (lambda: datetime.now(UTC))
-        self._image_cache = (
-            image_cache if image_cache is not None else _ThreadSafeImageCache(max_entries=_DEFAULT_IMAGE_CACHE_ENTRIES)
+        self._clock: Callable[[], datetime] = _resolve_optional(clock, lambda: lambda: datetime.now(UTC))
+        self._image_cache = _resolve_optional(
+            image_cache,
+            lambda: _ThreadSafeImageCache(max_entries=_DEFAULT_IMAGE_CACHE_ENTRIES),
         )
-        self._rate_limiter = rate_limiter if rate_limiter is not None else _PerUserRateLimiter()
+        self._rate_limiter = _resolve_optional(rate_limiter, _PerUserRateLimiter)
         self._make_conninfo = self._build_conninfo
-        self._pool = (
-            pool
-            if pool is not None
-            else ConnectionPool(
-                conninfo=self._make_conninfo,
-                min_size=1,
-                max_size=8,
-                max_lifetime=_DEFAULT_POOL_MAX_LIFETIME_SEC,
-                open=True,
-            )
-        )
+        self._pool = _resolve_optional(pool, self._create_connection_pool)
         logger.info(
-            "Initialized LakebaseBackend (host='{}', db='{}', images_dir='{}', target_table='{}', sslmode='{}').",
+            "Initialized LakebaseBackend (host='{}', db='{}', images_vol='{}', target_table='{}', sslmode='{}').",
             self._host,
             self._database,
-            self._images_dir,
+            self._images_volume_posix or "<unset>",
             self._target_events_table_fqn or "<unset>",
             self._sslmode,
+        )
+
+    def _create_connection_pool(self) -> Any:
+        """Open the default OAuth-refreshing psycopg3 ConnectionPool for Lakebase Postgres."""
+        from psycopg_pool import ConnectionPool
+
+        return ConnectionPool(
+            conninfo=self._make_conninfo,
+            min_size=1,
+            max_size=8,
+            max_lifetime=_DEFAULT_POOL_MAX_LIFETIME_SEC,
+            open=True,
         )
 
     def _build_conninfo(self) -> str:
@@ -681,13 +743,20 @@ class LakebaseBackend:
         }
 
     def load_product_image_bytes(self, product_id: str) -> tuple[bytes, str, str]:
-        """Resolve `.webp` or `.svg` bytes from UC Managed Volume with thread-safe LRU caching."""
+        """Resolve `.webp` or `.svg` bytes from local/FUSE disk or UC Managed Volume with LRU caching."""
         cached = self._image_cache.get(product_id)
         if cached is not None:
             return cached
 
-        result = _load_image_from_dir(self._images_dir, product_id, render_app_fallback_svg)
-        self._image_cache.put(product_id, result)
+        result, is_fallback = _load_image_from_volume(
+            self._images_dir,
+            self._images_volume_posix,
+            product_id,
+            render_app_fallback_svg,
+            volume_file_reader=self._volume_file_reader,
+        )
+        if not is_fallback:
+            self._image_cache.put(product_id, result)
         return result
 
 

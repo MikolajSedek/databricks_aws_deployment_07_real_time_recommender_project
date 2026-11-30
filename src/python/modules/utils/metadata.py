@@ -7,6 +7,15 @@ from pyspark.sql import types as T
 
 from src.python.modules.utils.config import RecommenderProjectConfig
 
+DEFAULT_LAKEBASE_READER_ROLE: str = "PUBLIC"
+
+_LAKEBASE_SERVING_TABLES: tuple[str, ...] = (
+    "public.user_realtime_recommendations",
+    "public.user_recent_events_20",
+    "public.dim_users_online",
+    "public.dim_products_online",
+)
+
 
 def build_dim_products_schema() -> T.StructType:
     """Return explicit StructType for `gold.dim_products` eliminating driver schema inference."""
@@ -214,14 +223,58 @@ def _build_uc_event_and_visual_table_ddls(config: RecommenderProjectConfig) -> l
     ]
 
 
-def _build_zerobus_grant_ddls(config: RecommenderProjectConfig, ingest_service_principal_id: str | None) -> list[str]:
-    """Build explicit Unity Catalog privilege grants required for the Zerobus ingest Service Principal."""
+def _build_service_principal_grant_ddls(
+    config: RecommenderProjectConfig,
+    ingest_service_principal_id: str | None,
+) -> list[str]:
+    """Build explicit Unity Catalog privilege grants for the Zerobus & pipeline execution Service Principal."""
     if not ingest_service_principal_id:
         return []
+    sp = f"`{ingest_service_principal_id}`"
+    images_vol = config.table_fqn(config.gold_schema, config.product_images_volume)
+    ckpt_vol = config.table_fqn(config.silver_schema, config.checkpoints_volume)
     return [
-        f"GRANT USE CATALOG ON CATALOG {config.catalog} TO `{ingest_service_principal_id}`",
-        f"GRANT USE SCHEMA ON SCHEMA {config.catalog}.{config.bronze_schema} TO `{ingest_service_principal_id}`",
-        f"GRANT SELECT, MODIFY ON TABLE {config.raw_events_fqn} TO `{ingest_service_principal_id}`",
+        f"GRANT USE CATALOG ON CATALOG {config.catalog} TO {sp}",
+        f"GRANT USE SCHEMA ON SCHEMA {config.catalog}.{config.bronze_schema} TO {sp}",
+        f"GRANT CREATE TABLE, SELECT, MODIFY ON SCHEMA {config.catalog}.{config.bronze_schema} TO {sp}",
+        f"GRANT SELECT, MODIFY ON TABLE {config.raw_events_fqn} TO {sp}",
+        (
+            f"GRANT USE SCHEMA, CREATE TABLE, CREATE MATERIALIZED VIEW, CREATE VOLUME, SELECT, MODIFY "
+            f"ON SCHEMA {config.catalog}.{config.silver_schema} TO {sp}"
+        ),
+        f"GRANT READ VOLUME, WRITE VOLUME ON VOLUME {ckpt_vol} TO {sp}",
+        (
+            f"GRANT USE SCHEMA, CREATE TABLE, CREATE VOLUME, SELECT, MODIFY "
+            f"ON SCHEMA {config.catalog}.{config.gold_schema} TO {sp}"
+        ),
+        f"GRANT READ VOLUME, WRITE VOLUME ON VOLUME {images_vol} TO {sp}",
+        (
+            f"GRANT USE SCHEMA, CREATE TABLE, SELECT, MODIFY "
+            f"ON SCHEMA {config.catalog}.{config.feature_schema} TO {sp}"
+        ),
+        f"GRANT USE SCHEMA, CREATE MODEL, EXECUTE ON SCHEMA {config.catalog}.{config.model_schema} TO {sp}",
+        (
+            f"GRANT USE SCHEMA, CREATE TABLE, SELECT, MODIFY "
+            f"ON SCHEMA {config.catalog}.{config.trace_schema} TO {sp}"
+        ),
+    ]
+
+
+def _build_app_service_principal_grant_ddls(
+    config: RecommenderProjectConfig,
+    app_service_principal_id: str | None,
+) -> list[str]:
+    """Build least-privilege Unity Catalog grants for the workspace-private Databricks App Service Principal."""
+    if not app_service_principal_id:
+        return []
+    sp = f"`{app_service_principal_id}`"
+    images_vol = config.table_fqn(config.gold_schema, config.product_images_volume)
+    return [
+        f"GRANT USE CATALOG ON CATALOG {config.catalog} TO {sp}",
+        f"GRANT USE SCHEMA ON SCHEMA {config.catalog}.{config.gold_schema} TO {sp}",
+        f"GRANT READ VOLUME ON VOLUME {images_vol} TO {sp}",
+        f"GRANT USE SCHEMA ON SCHEMA {config.catalog}.{config.bronze_schema} TO {sp}",
+        f"GRANT SELECT, MODIFY ON TABLE {config.raw_events_fqn} TO {sp}",
     ]
 
 
@@ -229,8 +282,9 @@ def build_unity_catalog_bootstrap_ddls(
     config: RecommenderProjectConfig,
     catalog_s3_location: str | None = None,
     ingest_service_principal_id: str | None = None,
+    app_service_principal_id: str | None = None,
 ) -> list[str]:
-    """Build idempotent DDL statements provisioning catalog, schemas, volumes, and clustered Delta tables.
+    """Build idempotent DDL statements provisioning catalog, schemas, volumes, Delta tables, and SP grants.
 
     Note: Silver Streaming Tables (`silver.cleaned_user_events`, `silver.quarantined_user_events`) and
     Materialized Views (`silver.user_initial_state_seed`) are owned exclusively by the Lakeflow Spark
@@ -241,13 +295,15 @@ def build_unity_catalog_bootstrap_ddls(
         *_build_catalog_and_schema_ddls(config, catalog_s3_location=catalog_s3_location),
         *_build_uc_volume_and_dimension_ddls(config),
         *_build_uc_event_and_visual_table_ddls(config),
-        *_build_zerobus_grant_ddls(config, ingest_service_principal_id),
+        *_build_service_principal_grant_ddls(config, ingest_service_principal_id),
+        *_build_app_service_principal_grant_ddls(config, app_service_principal_id),
     ]
     logger.debug(
-        "Built {} Unity Catalog bootstrap DDLs for catalog '{}' (zerobus_grants={}).",
+        "Built {} Unity Catalog bootstrap DDLs for catalog '{}' (pipeline_grants={}, app_grants={}).",
         len(ddls),
         config.catalog,
         bool(ingest_service_principal_id),
+        bool(app_service_principal_id),
     )
     return ddls
 
@@ -334,8 +390,24 @@ def _build_lakebase_dimension_ddls() -> list[str]:
     ]
 
 
-def build_lakebase_serving_ddls() -> list[str]:
-    """Build idempotent Lakebase Postgres DDLs for recommendations, recent events, synced dims, and indexes."""
-    ddls = [*_build_lakebase_recommendation_ddls(), *_build_lakebase_dimension_ddls()]
-    logger.debug("Built {} Lakebase Postgres serving DDLs.", len(ddls))
+def _build_lakebase_grant_ddls(reader_role: str | None = DEFAULT_LAKEBASE_READER_ROLE) -> list[str]:
+    """Build Postgres 17 read grants so Databricks App roles can query serving tables owned by batch SPs."""
+    if not reader_role or not reader_role.strip():
+        return []
+    role_ident = "PUBLIC" if reader_role.strip().upper() == "PUBLIC" else f'"{reader_role.strip()}"'
+    tables_csv = ", ".join(_LAKEBASE_SERVING_TABLES)
+    return [
+        f"GRANT USAGE ON SCHEMA public TO {role_ident}",
+        f"GRANT SELECT ON TABLE {tables_csv} TO {role_ident}",
+    ]
+
+
+def build_lakebase_serving_ddls(reader_role: str | None = DEFAULT_LAKEBASE_READER_ROLE) -> list[str]:
+    """Build idempotent Lakebase Postgres DDLs for recommendations, recent events, synced dims, indexes, and grants."""
+    ddls = [
+        *_build_lakebase_recommendation_ddls(),
+        *_build_lakebase_dimension_ddls(),
+        *_build_lakebase_grant_ddls(reader_role=reader_role),
+    ]
+    logger.debug("Built {} Lakebase Postgres serving DDLs (reader_role={}).", len(ddls), reader_role)
     return ddls

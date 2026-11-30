@@ -13,6 +13,11 @@ from typing import Any, Final
 
 from loguru import logger
 
+try:
+    from zerobus.sdk.shared import AckCallback as _BaseZerobusAckCallback
+except ImportError:  # pragma: no cover - optional dependency fallback
+    _BaseZerobusAckCallback = object  # type: ignore[misc, assignment]
+
 # Canonical allow-list of valid e-commerce interaction event types accepted by the dev trigger endpoint
 VALID_EVENT_TYPES: Final[frozenset[str]] = frozenset(
     {
@@ -24,6 +29,8 @@ VALID_EVENT_TYPES: Final[frozenset[str]] = frozenset(
         "PRODUCT_SEARCH",
     }
 )
+_POSTGRES_CREDENTIALS_API_PATH: Final[str] = "/api/2.0/postgres/credentials"
+_ENDPOINT_PATH_ENV_KEYS: Final[tuple[str, ...]] = ("ENDPOINT_NAME", "PGENDPOINT", "LAKEBASE_ENDPOINT_PATH")
 
 
 def escape_like_pattern(raw_search: str, *, max_length: int = 100) -> str:
@@ -43,12 +50,82 @@ def resolve_app_db_user(explicit_user: str | None = None) -> str:
     return resolved
 
 
-def _default_app_bearer_fetcher() -> str:
-    """Fetch a fresh OAuth bearer token using Databricks SDK unified authentication."""
+def _find_matching_endpoint_in_project(postgres_api: Any, project_name: str, target_host: str) -> str:
+    """Search branches and endpoints of a single Lakebase project for a hostname match."""
+    for branch in postgres_api.list_branches(parent=project_name):
+        for ep in postgres_api.list_endpoints(parent=branch.name):
+            hosts = getattr(getattr(ep, "status", None), "hosts", None)
+            if str(getattr(hosts, "host", "") or "").strip() == target_host:
+                return str(getattr(ep, "name", "") or "").strip()
+    return ""
+
+
+def _discover_app_lakebase_endpoint_path(target_host: str) -> str:
+    """Discover the Lakebase Autoscaling endpoint resource path matching `target_host` via WorkspaceClient."""
+    if not target_host:
+        return ""
+    try:
+        from databricks.sdk import WorkspaceClient
+
+        client = WorkspaceClient()
+        postgres_api = getattr(client, "postgres", None)
+        if postgres_api is None:
+            return ""
+        for project in postgres_api.list_projects():
+            matched = _find_matching_endpoint_in_project(postgres_api, project.name, target_host)
+            if matched:
+                return matched
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not discover Lakebase endpoint path for host '{}': {}", target_host, exc)
+    return ""
+
+
+def _normalize_endpoint_resource_path(raw_value: str) -> str:
+    """Return a valid Lakebase endpoint resource path (`projects/.../endpoints/...`) when recognizable."""
+    cleaned = raw_value.strip()
+    if "/endpoints/" in cleaned:
+        return cleaned
+    if "/databases/" in cleaned and cleaned.startswith("projects/"):
+        branch_prefix = cleaned.split("/databases/", 1)[0]
+        return f"{branch_prefix}/endpoints/primary"
+    return ""
+
+
+def _resolve_app_endpoint_path(explicit_endpoint: str | None = None, pg_host: str | None = None) -> str:
+    """Resolve Lakebase Autoscaling endpoint resource path from explicit arg, env vars, or host discovery."""
+    if explicit_endpoint and explicit_endpoint.strip():
+        return _normalize_endpoint_resource_path(explicit_endpoint) or explicit_endpoint.strip()
+    for env_key in _ENDPOINT_PATH_ENV_KEYS:
+        normalized = _normalize_endpoint_resource_path(os.environ.get(env_key, ""))
+        if normalized:
+            return normalized
+    resolved_host = (pg_host or os.environ.get("PGHOST", "")).strip()
+    if ".database." in resolved_host:
+        return _discover_app_lakebase_endpoint_path(resolved_host)
+    return ""
+
+
+def _mint_lakebase_database_credential(endpoint_path: str) -> str:
+    """Mint a Postgres-scoped Lakebase Autoscaling JWT using Databricks SDK or REST fallback."""
+    from databricks.sdk import WorkspaceClient
+
+    client = WorkspaceClient()
+    postgres_api = getattr(client, "postgres", None)
+    if postgres_api is not None and hasattr(postgres_api, "generate_database_credential"):
+        cred = postgres_api.generate_database_credential(endpoint=endpoint_path)
+        return str(getattr(cred, "token", "") or "").strip()
+
+    response = client.api_client.do("POST", _POSTGRES_CREDENTIALS_API_PATH, body={"endpoint": endpoint_path})
+    if isinstance(response, dict):
+        return str(response.get("token", "") or "").strip()
+    return ""
+
+
+def _fetch_sdk_or_env_bearer() -> str:
+    """Fetch an OAuth bearer token from Databricks SDK `Config().authenticate()` or env fallback."""
     from databricks.sdk.core import Config
 
-    cfg = Config()
-    headers = cfg.authenticate()
+    headers = Config().authenticate()
     auth_header = headers.get("Authorization") or headers.get("authorization") or ""
     if auth_header.lower().startswith("bearer "):
         return auth_header[7:].strip()
@@ -61,6 +138,23 @@ def _default_app_bearer_fetcher() -> str:
     raise RuntimeError("Unable to obtain Databricks OAuth bearer token from Config().authenticate().")
 
 
+def _default_app_bearer_fetcher(endpoint_path: str | None = None) -> str:
+    """Fetch a fresh Lakebase Postgres credential or Databricks SDK OAuth bearer token."""
+    resolved_endpoint = _resolve_app_endpoint_path(explicit_endpoint=endpoint_path)
+    if resolved_endpoint:
+        try:
+            pg_token = _mint_lakebase_database_credential(resolved_endpoint)
+            if pg_token:
+                return pg_token
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Lakebase credential minting failed for '{}'; falling back to SDK OAuth: {}",
+                resolved_endpoint,
+                exc,
+            )
+    return _fetch_sdk_or_env_bearer()
+
+
 @dataclass
 class AppLakebaseTokenProvider:
     """Self-contained thread-safe 45-minute TTL Databricks OAuth bearer provider for Databricks Apps."""
@@ -68,9 +162,19 @@ class AppLakebaseTokenProvider:
     refresh_interval_seconds: int = 45 * 60
     token_fetcher: Callable[[], str] | None = None
     clock: Callable[[], float] = time.monotonic
+    endpoint_path: str | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _cached_bearer: str | None = field(default=None, init=False, repr=False)
     _expires_at: float = field(default=0.0, init=False, repr=False)
+    _resolved_endpoint_path: str | None = field(default=None, init=False, repr=False)
+
+    def _fetch_bearer(self) -> str:
+        """Mint a fresh bearer token, caching any discovered Lakebase endpoint path across refreshes."""
+        if self.token_fetcher is not None:
+            return self.token_fetcher().strip()
+        if self._resolved_endpoint_path is None:
+            self._resolved_endpoint_path = _resolve_app_endpoint_path(explicit_endpoint=self.endpoint_path)
+        return _default_app_bearer_fetcher(endpoint_path=self._resolved_endpoint_path or None).strip()
 
     def get_oauth_bearer(self, *, force_refresh: bool = False) -> str:
         """Return a valid Databricks OAuth bearer token, refreshing transparently after 45 minutes."""
@@ -79,8 +183,7 @@ class AppLakebaseTokenProvider:
             if not force_refresh and self._cached_bearer and now < self._expires_at:
                 return self._cached_bearer
 
-            fetcher = self.token_fetcher or _default_app_bearer_fetcher
-            fresh_bearer = fetcher().strip()
+            fresh_bearer = self._fetch_bearer()
             if not fresh_bearer:
                 raise RuntimeError("Fetched empty OAuth bearer token for Lakebase Postgres.")
 
@@ -95,6 +198,55 @@ class AppLakebaseTokenProvider:
             self._cached_bearer = None
             self._expires_at = 0.0
             logger.debug("Invalidated cached app Lakebase OAuth bearer token.")
+
+
+def _read_stream_bytes(contents: Any) -> bytes | None:
+    """Drain and safely close a binary streaming response returned by Databricks SDK Files API."""
+    if contents is None:
+        return None
+    try:
+        payload = contents.read()
+    finally:
+        if hasattr(contents, "close"):
+            contents.close()
+    return bytes(payload) if payload else None
+
+
+@dataclass
+class AppVolumeFileReader:
+    """Thread-safe Unity Catalog Volume binary file reader using Databricks SDK Files API.
+
+    Databricks Apps containers do not FUSE-mount `/Volumes/...` on local POSIX disk;
+    all UC Volume reads must use `WorkspaceClient().files.download(path)`.
+    """
+
+    workspace_client_factory: Callable[[], Any] | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _client: Any | None = field(default=None, init=False, repr=False)
+
+    def _get_client(self) -> Any:
+        """Lazily initialize and reuse one WorkspaceClient across concurrent thumbnail threads."""
+        with self._lock:
+            if self._client is None:
+                if self.workspace_client_factory is not None:
+                    self._client = self.workspace_client_factory()
+                else:
+                    from databricks.sdk import WorkspaceClient
+
+                    self._client = WorkspaceClient()
+            return self._client
+
+    def read_bytes(self, volume_file_path: str) -> bytes | None:
+        """Download binary bytes from a UC Volume path (`/Volumes/...`), returning None if unavailable."""
+        normalized = volume_file_path.strip()
+        if not normalized.startswith("/Volumes/"):
+            return None
+        try:
+            response = self._get_client().files.download(normalized)
+            return _read_stream_bytes(getattr(response, "contents", None))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("UC Volume Files API read failed for '{}': {}", normalized, exc)
+            return None
 
 
 def publish_zerobus_test_event(
@@ -121,7 +273,7 @@ def publish_zerobus_test_event(
     acked = 0
     errors = 0
 
-    class _SingleEventCallback:
+    class _SingleEventCallback(_BaseZerobusAckCallback):  # type: ignore[misc]
         """Minimal AckCallback tracking durability outcome for a single dev test event."""
 
         def on_ack(self, _offset: Any) -> None:

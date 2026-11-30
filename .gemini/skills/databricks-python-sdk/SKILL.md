@@ -157,12 +157,13 @@ w = WorkspaceClient(
 )
 
 # Azure Service Principal
+import os
 w = WorkspaceClient(
     host="https://adb-xxx.azuredatabricks.net",
     azure_workspace_resource_id="/subscriptions/.../resourceGroups/.../providers/Microsoft.Databricks/workspaces/...",
     azure_tenant_id="tenant-id",
     azure_client_id="client-id",
-    azure_client_secret="secret"
+    azure_client_secret=os.environ["AZURE_CLIENT_SECRET"]
 )
 
 # Use a named profile from ~/.databrickscfg

@@ -4,6 +4,8 @@ Databricks SDK Authentication Examples
 Documentation: https://databricks-sdk-py.readthedocs.io/en/latest/authentication.html
 """
 
+import os
+
 from databricks.sdk import WorkspaceClient, AccountClient
 
 # =============================================================================
@@ -50,7 +52,7 @@ w = WorkspaceClient(
     azure_workspace_resource_id="/subscriptions/xxx/resourceGroups/xxx/providers/Microsoft.Databricks/workspaces/xxx",
     azure_tenant_id="your-tenant-id",
     azure_client_id="your-client-id",
-    azure_client_secret="your-client-secret"
+    azure_client_secret=os.environ["AZURE_CLIENT_SECRET"]
 )
 
 

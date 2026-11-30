@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -133,16 +135,88 @@ def test_product_image_endpoint_revalidates_with_etag_304_without_immutable(
     [
         ("recommender_dev.gold.product_images", "/Volumes/recommender_dev/gold/product_images"),
         ("/Volumes/recommender_dev/gold/product_images", "/Volumes/recommender_dev/gold/product_images"),
+        ("/Volumes/recommender_dev/gold/product_images/", "/Volumes/recommender_dev/gold/product_images"),
+        ("dbfs:/Volumes/recommender_dev/gold/product_images/", "/Volumes/recommender_dev/gold/product_images"),
         ("  recommender_prod.gold.product_images  ", "/Volumes/recommender_prod/gold/product_images"),
         ("", ""),
     ],
-    ids=["uc_three_part_fqn", "already_volumes_path", "trimmed_three_part_fqn", "empty_string"],
+    ids=[
+        "uc_three_part_fqn",
+        "already_volumes_path",
+        "trailing_slash_stripped",
+        "dbfs_prefix_stripped",
+        "trimmed_three_part_fqn",
+        "empty_string",
+    ],
 )
 def test_normalize_uc_volume_path_converts_valuefrom_binding(raw_value: str, expected_path: str) -> None:
     """Verify Databricks Apps valueFrom UC Volume bindings convert to POSIX /Volumes/... paths."""
     import backend
 
     assert backend.normalize_uc_volume_path(raw_value) == expected_path
+
+
+def test_app_volume_file_reader_downloads_via_sdk_and_caches_client(mocker: MockerFixture) -> None:
+    """Verify AppVolumeFileReader downloads UC Volume files via WorkspaceClient.files.download()."""
+    import runtime_clients
+
+    fake_client = mocker.MagicMock()
+    fake_client.files.download.side_effect = lambda _path: SimpleNamespace(contents=io.BytesIO(b"RIFFwebp-bytes"))
+    factory = mocker.MagicMock(return_value=fake_client)
+
+    reader = runtime_clients.AppVolumeFileReader(workspace_client_factory=factory)
+    first = reader.read_bytes("/Volumes/data_engineering_dev/gold/product_images/PRD-001.webp")
+    second = reader.read_bytes("/Volumes/data_engineering_dev/gold/product_images/PRD-002.webp")
+
+    assert first == b"RIFFwebp-bytes"
+    assert second == b"RIFFwebp-bytes"
+    factory.assert_called_once()
+    assert reader.read_bytes("/tmp/not-a-volume.webp") is None
+
+
+def test_lakebase_backend_loads_images_from_uc_volume_files_api_and_skips_caching_fallback(
+    mocker: MockerFixture,
+) -> None:
+    """Verify LakebaseBackend fetches .webp/.svg via UC Volume Files API and avoids caching fallback SVGs."""
+    import backend
+
+    calls: list[str] = []
+
+    def fake_reader(path: str) -> bytes | None:
+        calls.append(path)
+        if path.endswith("/PRD-001.webp"):
+            return b"RIFF-webp-payload"
+        if path.endswith("/PRD-002.svg"):
+            return b"<svg>ok</svg>"
+        return None
+
+    lb = backend.LakebaseBackend(
+        host="lakebase.example.local",
+        db_user="sp-app-client-id",
+        images_volume_path="data_engineering_dev.gold.product_images",
+        target_events_table_fqn="data_engineering_dev.bronze.raw_user_events",
+        token_provider=mocker.MagicMock(get_oauth_bearer=lambda: "oauth-token"),
+        pool=mocker.MagicMock(),
+        volume_file_reader=fake_reader,
+    )
+
+    data1, mime1, etag1 = lb.load_product_image_bytes("PRD-001")
+    assert data1 == b"RIFF-webp-payload"
+    assert mime1 == "image/webp"
+    assert etag1
+    # Second request served from LRU cache without additional Files API calls
+    assert lb.load_product_image_bytes("PRD-001") == (data1, mime1, etag1)
+    assert calls == ["/Volumes/data_engineering_dev/gold/product_images/PRD-001.webp"]
+
+    data2, mime2, _ = lb.load_product_image_bytes("PRD-002")
+    assert data2 == b"<svg>ok</svg>"
+    assert mime2 == "image/svg+xml"
+
+    # Missing image returns fallback SVG and does NOT poison the LRU cache
+    missing_data, missing_mime, _ = lb.load_product_image_bytes("PRD-999")
+    assert missing_mime == "image/svg+xml"
+    assert b"Image Unavailable" in missing_data
+    assert lb._image_cache.get("PRD-999") is None
 
 
 def test_create_backend_from_env_fails_closed_when_pghost_missing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,10 +254,11 @@ def test_lakebase_backend_enforces_tls_identity_and_input_validation(
     monkeypatch: pytest.MonkeyPatch,
     mocker: MockerFixture,
 ) -> None:
-    """Verify LakebaseBackend uses verify-full conninfo, requires real DB user, and validates trigger inputs."""
+    """Verify LakebaseBackend uses TLS require conninfo, requires real DB user, and validates trigger inputs."""
     import backend
 
     monkeypatch.delenv("PGUSER", raising=False)
+    monkeypatch.delenv("PGSSLMODE", raising=False)
     monkeypatch.delenv("DATABRICKS_CLIENT_ID", raising=False)
     fake_pool = mocker.MagicMock()
 
@@ -205,7 +280,7 @@ def test_lakebase_backend_enforces_tls_identity_and_input_validation(
         pool=fake_pool,
     )
     conninfo = lb._make_conninfo()
-    assert "sslmode=verify-full" in conninfo
+    assert "sslmode=require" in conninfo
     assert "application_name=recommender_webui" in conninfo
     assert "statement_timeout=15000" in conninfo
     assert "user=sp-app-client-id" in conninfo

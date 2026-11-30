@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -200,3 +201,75 @@ def test_stateful_processor_deduplicates_retries_evicts_cart_on_purchase_and_emi
     assert "PRD-002" not in carousel_ids
     assert not handle.map_states["active_cart_wishlist"].containsKey(("PRD-001",))
     assert handle.map_states["purchased_90d"].containsKey(("PRD-001",))
+
+
+def test_stateful_processor_handles_arrow_numpy_arrays_in_initial_state_and_candidates(
+    fallback_bundle: FallbackLookupBundle,
+) -> None:
+    """Verify handleInitialState & handleInputRows safely handle multi-element numpy.ndarray Arrow columns."""
+    handle = _FakeStatefulProcessorHandle()
+    processor = UserRecommenderStatefulProcessor(config={"carousel_size": 10}, fallback_bundle=fallback_bundle)
+    processor.init(handle)  # type: ignore[arg-type]
+
+    arrow_initial_state = pd.DataFrame(
+        [
+            {
+                "seed_ts_ms": 1764000000000,
+                "purchased_90d_product_ids": np.array(["PRD-002", "PRD-003"], dtype=object),
+                "active_cart_wishlist_product_ids": np.array(["PRD-004", "PRD-005"], dtype=object),
+                "recent_events_20_json": "[]",
+            }
+        ]
+    )
+    processor.handleInitialState(("USR-00002",), arrow_initial_state, None)
+
+    assert handle.map_states["purchased_90d"].containsKey(("PRD-002",))
+    assert handle.map_states["purchased_90d"].containsKey(("PRD-003",))
+    assert handle.map_states["active_cart_wishlist"].containsKey(("PRD-004",))
+    assert handle.map_states["active_cart_wishlist"].containsKey(("PRD-005",))
+
+    arrow_batch = pd.DataFrame(
+        [
+            {
+                "event_id": "evt-np-1",
+                "product_id": "PRD-001",
+                "product_name": "Item 1",
+                "brand": "Alder & Loom",
+                "product_description": "Desc 1",
+                "category": "Men_Apparel",
+                "subcategory": "Men_Chinos_Trousers",
+                "target_gender": "Men",
+                "target_age_group": "Adult_25_44",
+                "unit_price_usd": 79.0,
+                "price_category": "MID_RANGE",
+                "image_volume_path": "/Volumes/recommender_dev/gold/product_images/PRD-001.webp",
+                "event_type": "PRODUCT_CLICK",
+                "event_points": 15.0,
+                "event_timestamp_ms": 1764000200000,
+                "top_30_candidates": np.array(
+                    [
+                        {
+                            "candidate_product_id": "PRD-006",
+                            "product_name": "Item 6",
+                            "brand": "Alder & Loom",
+                            "product_description": "Desc 6",
+                            "category": "Men_Apparel",
+                            "subcategory": "Men_Chinos_Trousers",
+                            "target_gender": "Men",
+                            "target_age_group": "Adult_25_44",
+                            "unit_price_usd": 79.0,
+                            "price_category": "MID_RANGE",
+                            "image_volume_path": "/Volumes/recommender_dev/gold/product_images/PRD-006.webp",
+                            "similarity_score": 0.92,
+                        }
+                    ],
+                    dtype=object,
+                ),
+            }
+        ]
+    )
+    outputs = list(processor.handleInputRows(("USR-00002",), iter([arrow_batch]), None))
+    assert len(outputs) == 1
+    carousel = json.loads(str(outputs[0].iloc[0]["top_10_carousel_json"]))
+    assert len(carousel) == 10
+    assert carousel[0]["product_id"] == "PRD-006"

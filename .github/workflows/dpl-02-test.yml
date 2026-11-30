@@ -1,52 +1,52 @@
-name: PySpark & MLflow 3 Unit Tests & Coverage
+name: PySpark, MLflow 3 & Streaming Unit Tests
 
 on:
   workflow_call:
     inputs:
       python_version:
-        description: 'Python version'
+        description: 'Python version (>= 3.11)'
         type: string
         required: false
-        default: '3.11'
+        default: '3.12'
       java_version:
-        description: 'Java JDK version for PySpark JVM execution'
+        description: 'Java JDK version for local PySpark JVM execution'
         type: string
         required: false
         default: '17'
+      min_branch_coverage:
+        description: 'Minimum required branch coverage percentage for src/python'
+        type: string
+        required: false
+        default: '85'
 
 permissions:
   contents: read
-  id-token: write
-  pull-requests: write
 
 jobs:
   test:
-    name: PySpark & MLflow 3 Unit Tests & Coverage
+    name: PySpark, MLflow 3, Streaming & WebUI Unit Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
-      # Setup Java JDK (required by PySpark SparkSession local driver runtime)
       - name: Setup Java JDK
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: ${{ inputs.java_version }}
 
-      # Setup uv using official Astral GitHub action with lockfile caching
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v5
         with:
+          python-version: ${{ inputs.python_version }}
           enable-cache: true
           cache-dependency-glob: 'uv.lock'
 
-      # Install project dependencies with uv including dev extras (pyspark, mlflow, lightgbm, optuna, pytest, pytest-cov)
-      - name: Install dependencies with uv
-        run: uv sync --frozen --all-extras
+      - name: Install Python Test & App Dependencies
+        run: uv sync --frozen --extra app --extra dev
 
-      # Validate building python wheel artifact and confirm wheel filename matches databricks.yml
-      - name: Verify Wheel Build & Bundle Filename Parity
+      - name: Verify Wheel Build & databricks.yml Filename Parity
         run: |
           uv build --wheel
           uv run python -c "
@@ -55,11 +55,10 @@ jobs:
           meta = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']
           expected = f\"{meta['name']}-{meta['version']}-py3-none-any.whl\"
           assert (Path('dist') / expected).is_file(), f'Missing wheel {expected}'
-          assert expected in Path('databricks.yml').read_text(encoding='utf-8'), f'{expected} not found in databricks.yml'
+          assert expected in Path('databricks.yml').read_text(encoding='utf-8'), f'{expected} missing from databricks.yml'
           print(f'Verified wheel parity: {expected}')
           "
 
-      # Verify Databricks App source folder imports cleanly in isolation (no repo-root src.python.* dependency)
       - name: Verify Databricks App Isolated Import Smoke Test
         run: |
           uv run python -c "
@@ -81,36 +80,32 @@ jobs:
           print('Databricks App isolated import smoke test passed')
           "
 
-      # Execute pytest suite in parallel with branch coverage and minimum threshold enforcement
-      - name: Run PySpark & MLflow 3 Pytest Suite with Branch Coverage
+      - name: Run Parallel Pytest Suite with Branch Coverage
         run: |
           uv run pytest -v \
             -n 4 --dist=loadgroup \
             --strict-markers \
             --cov=src/python \
             --cov-branch \
-            --cov-fail-under=85 \
+            --cov-fail-under=${{ inputs.min_branch_coverage }} \
             --cov-report=term-missing \
             --cov-report=xml:coverage.xml \
             tests/
 
-      # Upload coverage report artifact
       - name: Upload Coverage Artifact
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pyspark-mlflow-test-coverage
-          path: |
-            coverage.xml
+          name: recommender-test-coverage
+          path: coverage.xml
           retention-days: 7
 
-      # Attach PySpark test & coverage summary to GitHub Job Summary
-      - name: Add Test Summary to Job Summary
+      - name: Publish Test & Coverage Job Summary
         if: always()
         run: |
-          echo "### PySpark & MLflow 3 Unit Tests & Coverage Summary" >> $GITHUB_STEP_SUMMARY
-          echo "- **Java Virtual Machine**: Temurin JDK ${{ inputs.java_version }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Python Environment**: Managed via uv lockfile" >> $GITHUB_STEP_SUMMARY
-          echo "- **Wheel Package Build**: Verified (\`dist/*.whl\` matches \`databricks.yml\`)" >> $GITHUB_STEP_SUMMARY
-          echo "- **Databricks App Isolation**: Verified standalone import without \`src.python.*\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Test Execution**: Passed parallel pytest-xdist loadgroup test suites (branch coverage >= 85%)" >> $GITHUB_STEP_SUMMARY
+          echo "### PySpark, MLflow 3 & Streaming Unit Tests" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Java Runtime**: Eclipse Temurin JDK \`${{ inputs.java_version }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Python Runtime**: \`${{ inputs.python_version }}\` via \`uv\` lockfile" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Wheel Build Parity**: \`dist/*.whl\` verified against \`databricks.yml\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Databricks App Isolation**: Verified standalone \`src/apps/recommender_webui\` import" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Coverage Gate**: Branch coverage >= \`${{ inputs.min_branch_coverage }}%\`" >> "$GITHUB_STEP_SUMMARY"

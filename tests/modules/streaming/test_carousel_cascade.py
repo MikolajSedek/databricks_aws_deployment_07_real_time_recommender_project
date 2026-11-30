@@ -43,9 +43,16 @@ def cascade_lookup_fixtures() -> dict[str, Any]:
     subcat_sim = {"Men_Dress_Shoes": [("Men_Chinos_Trousers", 0.90)]}
     cat_sim = {"Men_Footwear": [("Men_Apparel", 0.85)]}
     bestsellers = {
+        "subcat:Men_Dress_Shoes": [
+            _item("PRD-SHOE-BS1", "Men_Footwear", "Men_Dress_Shoes", score=0.92),
+            _item("PRD-SHOE-BS2", "Men_Footwear", "Men_Dress_Shoes", score=0.88),
+        ],
         "subcat:Men_Chinos_Trousers": [
             _item("PRD-CHINO-2", "Men_Apparel", "Men_Chinos_Trousers", score=0.75),
             _item("PRD-CHINO-3", "Men_Apparel", "Men_Chinos_Trousers", score=0.70),
+        ],
+        "cat:Men_Footwear": [
+            _item("PRD-BOOT-1", "Men_Footwear", "Men_Casual_Boots", score=0.72),
         ],
         "cat:Men_Apparel": [
             _item("PRD-SHIRT-1", "Men_Apparel", "Men_Casual_Shirts", score=0.65),
@@ -116,6 +123,14 @@ def test_build_top_10_carousel_enforces_exclusions_4_tiers_and_post_purchase_boo
     assert result.items[1]["product_id"] == "PRD-SHOE-2"
     assert result.items[1]["rank_delta"] == -1  # moved from rank #1 -> #2
 
+    # Post-purchase skips purchased subcategory bestsellers in Tier 2, cascading directly to related subcategory
+    tier2_items = [item for item in result.items if item["provenance_tier"] == "SUBCAT_SIM_BESTSELLER"]
+    assert [item["product_id"] for item in tier2_items] == ["PRD-CHINO-2", "PRD-CHINO-3"]
+
+    # Tier 3 prioritizes interacted category before similar categories
+    tier3_items = [item for item in result.items if item["provenance_tier"] == "CAT_SIM_BESTSELLER"]
+    assert [item["product_id"] for item in tier3_items] == ["PRD-BOOT-1", "PRD-SHIRT-1", "PRD-SHIRT-2"]
+
     # Newly introduced items carry is_new=True
     assert result.items[2]["is_new"] is True
     assert result.items[2]["rank_delta"] is None
@@ -128,3 +143,48 @@ def test_build_top_10_carousel_enforces_exclusions_4_tiers_and_post_purchase_boo
         "CAT_SIM_BESTSELLER",
         "DEMOGRAPHIC_GLOBAL_BESTSELLER",
     }
+
+
+def test_tier2_prioritizes_interacted_subcategory_bestsellers_before_similar_subcategories(
+    cascade_lookup_fixtures: dict[str, Any],
+) -> None:
+    """Verify non-purchase Tier 2 serves interacted-subcategory bestsellers first, then cascades to similar ones."""
+    recent_events = [
+        {
+            "event_id": "evt-click-1",
+            "product_id": "PRD-SHOE-1",
+            "product_name": "Oxford Shoes",
+            "category": "Men_Footwear",
+            "subcategory": "Men_Dress_Shoes",
+            "event_type": "PRODUCT_CLICK",
+            "event_points": 15.0,
+        }
+    ]
+    result = build_top_10_carousel(
+        recent_events=recent_events,
+        p2p_candidates={},
+        subcat_sim_lookup=cascade_lookup_fixtures["subcat"],
+        cat_sim_lookup=cascade_lookup_fixtures["cat"],
+        bestsellers_lookup=cascade_lookup_fixtures["bestsellers"],
+        excluded_30m={"PRD-SHOE-1"},
+        excluded_cart_wishlist=set(),
+        excluded_90d_purchased=set(),
+        previous_rank_map={},
+        previous_version=0,
+    )
+
+    tier2_items = [item for item in result.items if item["provenance_tier"] == "SUBCAT_SIM_BESTSELLER"]
+    assert [item["product_id"] for item in tier2_items] == [
+        "PRD-SHOE-BS1",
+        "PRD-SHOE-BS2",
+        "PRD-CHINO-2",
+        "PRD-CHINO-3",
+    ]
+    assert tier2_items[0]["explanation"] == "Top bestseller in Men_Dress_Shoes"
+    assert tier2_items[1]["explanation"] == "Top bestseller in Men_Dress_Shoes"
+    assert tier2_items[2]["explanation"] == "Top bestseller in related Men_Chinos_Trousers"
+
+    tier3_items = [item for item in result.items if item["provenance_tier"] == "CAT_SIM_BESTSELLER"]
+    assert [item["product_id"] for item in tier3_items] == ["PRD-BOOT-1", "PRD-SHIRT-1", "PRD-SHIRT-2"]
+    assert tier3_items[0]["explanation"] == "Popular in Men_Footwear"
+    assert tier3_items[1]["explanation"] == "Popular in related department Men_Apparel"

@@ -28,26 +28,51 @@ for candidate_path in (str(_SRC_ROOT), str(_REPO_ROOT)):
 os.environ["PYSPARK_PYTHON"] = sys.executable
 os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
 
+# Bound concurrent Spark JVMs under `--dist=loadgroup` (3 x 1 GB driver heap max by default)
+_DEFAULT_MAX_SPARK_XDIST_GROUPS = 3
+_SPARK_XDIST_GROUPS_ENV_VAR = "PYTEST_SPARK_XDIST_GROUPS"
 
-def _resolve_loadgroup_nodeid(item: pytest.Item) -> str:
+
+def _resolve_spark_group_count(config: pytest.Config) -> int:
+    """Compute a deterministic, worker-consistent number of `@spark_<k>` xdist groups.
+
+    Defaults to `min(3, workercount - 1)` when multiple xdist workers are active so Spark tests
+    fan out across up to 3 bounded JVMs while reserving at least 1 worker for `@mlflow` and
+    fast unit tests. Override via `PYTEST_SPARK_XDIST_GROUPS` (e.g., `1` on low-RAM hosts).
+    """
+    workerinput = getattr(config, "workerinput", None)
+    workercount = int(workerinput.get("workercount", 1)) if isinstance(workerinput, dict) else 1
+    if workercount <= 1:
+        return 1
+
+    env_override = os.environ.get(_SPARK_XDIST_GROUPS_ENV_VAR, "").strip()
+    if env_override.isdigit() and int(env_override) >= 1:
+        return min(int(env_override), workercount)
+    return max(1, min(_DEFAULT_MAX_SPARK_XDIST_GROUPS, workercount - 1))
+
+
+def _resolve_loadgroup_nodeid(
+    item: pytest.Item,
+    spark_group_index: int,
+    spark_group_count: int,
+) -> tuple[str, bool]:
     """Resolve the target `loadgroup` nodeid for a collected pytest item.
 
-    Preserves explicit `@pytest.mark.xdist_group(...)` suffixes, pins Spark-backed tests
-    to a single `@spark` group (one JVM across workers) and MLflow-backed tests to `@mlflow`
-    (one pre-migrated SQLite template DB), and leaves all other fast unit tests ungrouped so
-    `LoadGroupScheduling` distributes them across the remaining xdist workers.
+    Preserves explicit `@pytest.mark.xdist_group(...)` suffixes, round-robins Spark-backed tests
+    across bounded `@spark_<k>` groups, pins non-Spark MLflow tests to `@mlflow` (sharing one
+    pre-migrated SQLite template DB), and leaves fast unit tests ungrouped for free fan-out.
     """
     raw_nodeid = str(getattr(item, "_nodeid", item.nodeid))
     has_group_suffix = raw_nodeid.rfind("@") > raw_nodeid.rfind("]")
     if has_group_suffix:
-        return raw_nodeid
+        return raw_nodeid, False
 
     fixturenames = set(getattr(item, "fixturenames", ()))
     if "spark" in fixturenames:
-        return f"{item.nodeid}@spark"
+        return f"{item.nodeid}@spark_{spark_group_index % spark_group_count}", True
     if "mlflow_tracking_uri" in fixturenames:
-        return f"{item.nodeid}@mlflow"
-    return item.nodeid
+        return f"{item.nodeid}@mlflow", False
+    return item.nodeid, False
 
 
 @pytest.hookimpl(trylast=True)
@@ -56,8 +81,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
     In pytest >= 9.2, `Node.nodeid` reads `Node._id` instead of `Node._nodeid`, whereas pytest-xdist 3.8
     mutates `item._nodeid` when applying `--dist=loadgroup`. Synchronizing `item._id` ensures `@<group>`
-    suffixes are preserved for `LoadGroupScheduling` so Spark JVMs and MLflow template DBs stay strictly
-    bounded to their dedicated groups while fast unit tests fan out across remaining workers.
+    suffixes are preserved for `LoadGroupScheduling` so Spark JVMs and MLflow template DBs stay bounded
+    to their dedicated groups while fast unit tests fan out across remaining workers.
     """
     if not config.getoption("loadgroup", False):
         return
@@ -70,8 +95,12 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     except ImportError:
         coerce_fn = None
 
+    spark_group_count = _resolve_spark_group_count(config)
+    spark_group_index = 0
     for item in items:
-        target_nodeid = _resolve_loadgroup_nodeid(item)
+        target_nodeid, assigned_spark = _resolve_loadgroup_nodeid(item, spark_group_index, spark_group_count)
+        if assigned_spark:
+            spark_group_index += 1
         if target_nodeid != item.nodeid:
             item._nodeid = target_nodeid  # type: ignore[attr-defined]
             if coerce_fn is not None and hasattr(item, "_id"):

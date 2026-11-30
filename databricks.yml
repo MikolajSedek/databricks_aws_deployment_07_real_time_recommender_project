@@ -17,6 +17,12 @@ variables:
   experiment_root:
     description: "Workspace directory isolating MLflow 3 experiments per bundle target"
     default: "/Shared/realtime_recommender/${bundle.target}"
+  performance_target:
+    description: "Serverless Jobs performance mode (STANDARD for cost efficiency; PERFORMANCE_OPTIMIZED for lowest latency)"
+    default: "STANDARD"
+  streaming_pause_status:
+    description: "Continuous streaming job pause status (PAUSED in dev to scale to zero when idle; UNPAUSED in staging/prod)"
+    default: "UNPAUSED"
   lakebase_project_id:
     description: "Databricks Lakebase Autoscaling Postgres project ID (configured with 5-minute scale-to-zero)"
     default: "recommender-oltp-${bundle.target}"
@@ -35,12 +41,39 @@ variables:
   lakebase_sink_batch_interval:
     description: "Spark duration flush interval for the native Databricks Lakebase Structured Streaming sink"
     default: "100 milliseconds"
+  streaming_checkpoint_subdir:
+    description: "Checkpoint subdirectory under silver.streaming_checkpoints for clean RocksDB state cutovers"
+    default: "realtime_carousel_v3_native"
+  zerobus_server_endpoint:
+    description: "Databricks Zerobus Ingest gRPC endpoint URL (https://<workspace-id>.zerobus.<region>.cloud.databricks.com)"
+    default: ""
+  zerobus_secret_scope:
+    description: "Databricks Secret Scope storing Service Principal OAuth credentials (client_id, client_secret) for Zerobus Ingest"
+    default: "recommender-zerobus-${bundle.target}"
+  traffic_producer_num_batches:
+    description: "Total Zerobus micro-batches published across repeated Markov-chain rounds (10,000,000 = 1,000 rounds x 10,000)"
+    default: "10000000"
+  traffic_producer_batches_per_round:
+    description: "Markov-chain batches per round before flushing and starting the next round (10,000 = 50,000 events/round)"
+    default: "10000"
+  traffic_producer_batch_size:
+    description: "Events per logical Zerobus micro-batch"
+    default: "5"
+  traffic_producer_batch_delay_ms:
+    description: "Optional pacing delay in milliseconds between batches (0 for maximum Zerobus throughput)"
+    default: "0"
+  traffic_producer_flush_every_batches:
+    description: "Durability flush cadence in batches over non-blocking Zerobus gRPC (aligned to 10,000-batch round)"
+    default: "10000"
+  traffic_producer_ingest_chunk_size:
+    description: "Events coalesced per Zerobus ingest_records_offset wire call when batch_delay_ms=0"
+    default: "500"
   small_ec2_node_type:
-    description: "Small AWS EC2 instance type for single-node batch jobs, Lakeflow SDP, and streaming driver"
-    default: "m5a.xlarge"
+    description: "Small AWS EC2 instance type with local NVMe disk for single-node batch jobs, Lakeflow SDP, and streaming driver"
+    default: "m5d.xlarge"
   streaming_ec2_node_type:
     description: "Memory-optimized small AWS NVMe EC2 worker (32GB RAM, 4 vCPU, 150GB NVMe) for RocksDB + PyArrow streaming"
-    default: "r5d.xlarge"
+    default: "r6id.xlarge"
   precomputed_embeddings_csv:
     description: "Workspace path to locally/Colab precomputed 1D SigLIP image embeddings CSV"
     default: "${workspace.file_path}/assets/product_image_embeddings.csv"
@@ -55,7 +88,7 @@ variables:
     default: "google/siglip-base-patch16-224"
   visual_embedding_model_revision:
     description: "Pinned Hugging Face commit SHA for reproducible weights (ignored when loading from a UC Volume directory)"
-    default: "7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed"
+    default: "7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed"  # pragma: allowlist secret
   visual_ai_gateway_endpoint:
     description: "Optional Databricks External Model endpoint (e.g. AWS Bedrock Titan Multimodal) when backend=databricks_ai_gateway"
     default: ""
@@ -124,6 +157,13 @@ resources:
             path: "./src/python/pipelines/lakeflow_silver_events_sdp.py"
       configuration:
         pipeline.catalog: "${var.catalog}"
+      permissions:
+        # Databricks Service Principal Application ID managing Lakeflow SDP execution.
+        # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
+        - level: "CAN_MANAGE"
+          service_principal_name: "${var.deploy_service_principal_id}"
+        - level: "CAN_VIEW"
+          group_name: "${var.app_viewer_group}"
 
   jobs:
     recommender_batch_bootstrap_and_train:
@@ -137,11 +177,25 @@ resources:
       # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
       run_as:
         service_principal_name: "${var.deploy_service_principal_id}"
+      performance_target: "${var.performance_target}"
       timeout_seconds: 10800
       tags:
         project: "realtime_recommender"
         env: "${bundle.target}"
         workload: "batch_training"
+      permissions:
+        # Databricks Service Principal Application ID managing batch bootstrap and MLflow 3 training jobs.
+        # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
+        - level: "CAN_MANAGE"
+          service_principal_name: "${var.deploy_service_principal_id}"
+        - level: "CAN_VIEW"
+          group_name: "${var.app_viewer_group}"
+      environments:
+        - environment_key: serverless_ml_env
+          spec:
+            client: "2"
+            dependencies:
+              - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
       job_clusters:
         - job_cluster_key: small_ec2_batch_cluster
           new_cluster:
@@ -213,11 +267,9 @@ resources:
           depends_on:
             - task_key: refresh_silver_sdp
             - task_key: compute_visual_embeddings
-          job_cluster_key: small_ec2_batch_cluster
+          environment_key: serverless_ml_env
           timeout_seconds: 5400
           max_retries: 0
-          libraries:
-            - whl: "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
           python_wheel_task:
             package_name: databricks_realtime_recommender
             entry_point: train_similarity_and_ranker
@@ -249,6 +301,13 @@ resources:
         project: "realtime_recommender"
         env: "${bundle.target}"
         workload: "visual_embeddings"
+      permissions:
+        # Databricks Service Principal Application ID managing visual embedding refresh runs.
+        # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
+        - level: "CAN_MANAGE"
+          service_principal_name: "${var.deploy_service_principal_id}"
+        - level: "CAN_VIEW"
+          group_name: "${var.app_viewer_group}"
       job_clusters:
         - job_cluster_key: small_ec2_visual_cluster
           new_cluster:
@@ -286,19 +345,80 @@ resources:
               - "--precomputed-csv"
               - "${var.precomputed_embeddings_csv}"
 
+    recommender_traffic_producer:
+      name: "[${bundle.target}] On-Demand Zerobus Live Traffic Producer (10M Batches / 10k Rounds)"
+      description: >-
+        On-demand Serverless Standard job running repeated 10,000-batch Markov-chain rounds (1,000 rounds = 10,000,000
+        batches total) with 500-event wire chunk coalescing and 0ms sleep into Unity Catalog bronze.raw_user_events
+        via non-blocking Databricks Zerobus gRPC Ingest (OAuth credentials resolved via Databricks Secret Scope).
+      # Databricks Service Principal Application ID executing the on-demand Zerobus traffic producer.
+      # NOTE: The client secret must NEVER be placed in code or config; stored strictly in Databricks Secret Scope.
+      run_as:
+        service_principal_name: "${var.deploy_service_principal_id}"
+      performance_target: "${var.performance_target}"
+      timeout_seconds: 86400
+      tags:
+        project: "realtime_recommender"
+        env: "${bundle.target}"
+        workload: "zerobus_traffic_producer"
+      permissions:
+        # Databricks Service Principal Application ID managing on-demand Zerobus traffic producer runs.
+        # NOTE: The client secret must NEVER be placed in code or config; stored strictly in Databricks Secret Scope.
+        - level: "CAN_MANAGE"
+          service_principal_name: "${var.deploy_service_principal_id}"
+        - level: "CAN_VIEW"
+          group_name: "${var.app_viewer_group}"
+      environments:
+        - environment_key: serverless_zerobus_env
+          spec:
+            client: "2"
+            dependencies:
+              - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
+      tasks:
+        - task_key: publish_zerobus_traffic
+          description: "Stream 10,000-batch Markov rounds up to 10,000,000 batches into bronze.raw_user_events via Zerobus gRPC."
+          environment_key: serverless_zerobus_env
+          timeout_seconds: 86400
+          max_retries: 0
+          python_wheel_task:
+            package_name: databricks_realtime_recommender
+            entry_point: run_zerobus_traffic_producer
+            parameters:
+              - "--catalog"
+              - "${var.catalog}"
+              - "--mode"
+              - "zerobus"
+              - "--zerobus-endpoint"
+              - "${var.zerobus_server_endpoint}"
+              - "--secret-scope"
+              - "${var.zerobus_secret_scope}"
+              - "--num-batches"
+              - "${var.traffic_producer_num_batches}"
+              - "--batches-per-round"
+              - "${var.traffic_producer_batches_per_round}"
+              - "--batch-size"
+              - "${var.traffic_producer_batch_size}"
+              - "--batch-delay-ms"
+              - "${var.traffic_producer_batch_delay_ms}"
+              - "--flush-every-batches"
+              - "${var.traffic_producer_flush_every_batches}"
+              - "--ingest-chunk-size"
+              - "${var.traffic_producer_ingest_chunk_size}"
+
     recommender_realtime_carousel_stream:
       name: "[${bundle.target}] Real-Time Stateful Recommender Stream (RocksDB -> Native Lakebase Sink)"
       description: >-
-        Continuous Structured Streaming transformWithState job on DBR 18 LTS using a memory-optimized AWS NVMe
-        Classic EC2 worker (1x r5d.xlarge, 32GB RAM + 150GB NVMe) with a small m5a.xlarge driver,
-        bounded-memory RocksDB changelog checkpointing, and the native Databricks Lakebase Structured Streaming
-        sink (format='postgresql') with automatic Service Principal OAuth and transactional upserts.
+        Continuous Serverless Structured Streaming transformWithStateInPandas job (Serverless Env v5 + RocksDB state
+        store + Trigger.AvailableNow()) writing to the native Databricks Lakebase Structured Streaming sink
+        (format='postgresql') with automatic Service Principal OAuth and transactional upserts.
       # Databricks Service Principal Application ID executing the continuous streaming job.
       # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
       run_as:
         service_principal_name: "${var.deploy_service_principal_id}"
+      performance_target: "${var.performance_target}"
       continuous:
-        pause_status: UNPAUSED
+        pause_status: "${var.streaming_pause_status}"
+        task_retry_mode: NEVER
       health:
         rules:
           - metric: STREAMING_BACKLOG_SECONDS
@@ -308,35 +428,35 @@ resources:
         project: "realtime_recommender"
         env: "${bundle.target}"
         workload: "realtime_streaming"
-      job_clusters:
-        - job_cluster_key: realtime_rocksdb_streaming_cluster
-          new_cluster:
-            spark_version: "18.x-scala2.13"
-            driver_node_type_id: "${var.small_ec2_node_type}"
-            node_type_id: "${var.streaming_ec2_node_type}"
-            num_workers: 1
-            data_security_mode: "SINGLE_USER"
-            spark_conf:
-              spark.databricks.photon.enabled: "false"
-              spark.sql.shuffle.partitions: "8"
-              spark.sql.streaming.stateStore.providerClass: >-
-                org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
-              spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled: "true"
-              spark.sql.streaming.stateStore.rocksdb.boundedMemoryUsage: "true"
+      permissions:
+        # Databricks Service Principal Application ID managing continuous real-time recommender streaming.
+        # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
+        - level: "CAN_MANAGE"
+          service_principal_name: "${var.deploy_service_principal_id}"
+        - level: "CAN_VIEW"
+          group_name: "${var.app_viewer_group}"
+      environments:
+        - environment_key: serverless_streaming_env
+          spec:
+            environment_version: "5"
+            dependencies:
+              - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
       tasks:
         - task_key: run_realtime_carousel_stream
           description: "Stream bronze raw_user_events through transformWithState 4-tier cascade into native Lakebase Postgres sink."
-          job_cluster_key: realtime_rocksdb_streaming_cluster
-          libraries:
-            - whl: "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
+          environment_key: serverless_streaming_env
           python_wheel_task:
             package_name: databricks_realtime_recommender
             entry_point: run_realtime_carousel_stream
             parameters:
               - "--catalog"
               - "${var.catalog}"
+              - "--trigger-mode"
+              - "available_now"
               - "--sink-mode"
               - "native"
+              - "--checkpoint-subdir"
+              - "${var.streaming_checkpoint_subdir}"
               - "--lakebase-endpoint"
               - "${var.lakebase_project_id}.${var.lakebase_branch_id}.${var.lakebase_endpoint_id}"
               - "--lakebase-project-id"
@@ -394,13 +514,19 @@ targets:
     variables:
       catalog: "data_engineering_dev"
       experiment_root: "/Workspace/Users/${workspace.current_user.userName}/realtime_recommender/${bundle.target}"
-      lakebase_host: "ep-red-mountain-d7uddhsf.database.eu-central-1.cloud.databricks.com"
+      # Auto-discovered at runtime when empty; override via BUNDLE_VAR_lakebase_host if needed.
+      lakebase_host: ""
+      # Auto-discovered from WorkspaceClient().get_workspace_id() when empty; override via BUNDLE_VAR_zerobus_server_endpoint.
+      zerobus_server_endpoint: ""
+      zerobus_secret_scope: "recommender-zerobus-dev"  # pragma: allowlist secret
+      performance_target: "STANDARD"
+      streaming_pause_status: "PAUSED"
       app_viewer_group: "users"
       enable_test_event_trigger: "true"
-      # Dev-only placeholder SP ID; override via BUNDLE_VAR_deploy_service_principal_id for headless CI deploys.
-      # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
-      deploy_service_principal_id: "56f6251b-9f74-428e-98d7-d03e6a8fdaad"
-      trace_warehouse_id: "bc82bc9b4baa4c00"
+      # Supply deploy_service_principal_id via BUNDLE_VAR_deploy_service_principal_id or --var at deploy time.
+      # NOTE: Never commit real Service Principal IDs or OAuth client secrets; provide secrets via DATABRICKS_CLIENT_SECRET.
+      # Optional Serverless SQL Warehouse ID for UC trace queries; override via BUNDLE_VAR_trace_warehouse_id.
+      trace_warehouse_id: ""
 
   staging:
     mode: production

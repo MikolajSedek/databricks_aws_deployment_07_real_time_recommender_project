@@ -15,7 +15,11 @@ from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
 from src.python.modules.utils.config import RECENT_EVENTS_WINDOW_SIZE, classify_price_category
-from src.python.modules.utils.lakebase_auth import LakebaseTokenProvider
+from src.python.modules.utils.lakebase_auth import (
+    DEFAULT_LAKEBASE_SSLMODE,
+    LakebaseTokenProvider,
+    resolve_lakebase_db_user,
+)
 from src.python.modules.utils.metadata import build_lakebase_serving_ddls
 from src.python.modules.utils.progress import ProgressTracker, iter_with_progress
 
@@ -364,12 +368,10 @@ def _open_lakebase_connection(
     statement_timeout_ms: int = _DEFAULT_STATEMENT_TIMEOUT_MS,
 ) -> Any:
     """Open a TLS-enforced psycopg v3 connection authenticated with a 45m auto-refreshed OAuth bearer."""
-    resolved_user = (db_user or os.environ.get("PGUSER") or os.environ.get("DATABRICKS_CLIENT_ID") or "").strip()
-    if not resolved_user:
-        raise ValueError(
-            "Lakebase Postgres database identity is required via db_user, PGUSER, or DATABRICKS_CLIENT_ID."
-        )
-    resolved_sslmode = (sslmode or os.environ.get("PGSSLMODE", "verify-full")).strip() or "verify-full"
+    resolved_user = resolve_lakebase_db_user(db_user)
+    resolved_sslmode = (
+        (sslmode or os.environ.get("PGSSLMODE", DEFAULT_LAKEBASE_SSLMODE)).strip() or DEFAULT_LAKEBASE_SSLMODE
+    )
     oauth_bearer = token_provider.get_oauth_bearer()
     return psycopg.connect(
         host=lakebase_host,

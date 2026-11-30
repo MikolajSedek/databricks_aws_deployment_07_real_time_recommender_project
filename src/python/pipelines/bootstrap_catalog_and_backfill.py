@@ -92,24 +92,35 @@ def _execute_unity_catalog_ddls(
     *,
     catalog_s3_location: str | None,
     ingest_service_principal_id: str | None,
+    app_service_principal_id: str | None = None,
 ) -> None:
-    """Execute Unity Catalog bootstrap DDLs, tolerating pre-existing catalogs on metastore privilege limits."""
+    """Execute Unity Catalog bootstrap DDLs and grants, tolerating pre-existing catalog/grant privilege limits."""
     ddls = build_unity_catalog_bootstrap_ddls(
         config=config,
         catalog_s3_location=catalog_s3_location,
         ingest_service_principal_id=ingest_service_principal_id,
+        app_service_principal_id=app_service_principal_id,
     )
     for ddl in iter_with_progress(ddls, desc="Executing Unity Catalog DDLs", unit="ddl"):
         try:
             spark.sql(ddl)
         except Exception as exc:
             err_msg = str(exc)
-            is_catalog_create = "CREATE CATALOG" in ddl.upper()
+            upper_ddl = ddl.upper()
+            is_catalog_create = "CREATE CATALOG" in upper_ddl
+            is_grant_stmt = upper_ddl.startswith("GRANT ")
             is_ignorable_error = "PERMISSION_DENIED" in err_msg or "already exists" in err_msg.lower()
             if is_catalog_create and is_ignorable_error:
                 logger.info(
                     "Catalog {} already exists or caller lacks CREATE CATALOG metastore privilege: {}",
                     config.catalog,
+                    err_msg,
+                )
+                continue
+            if is_grant_stmt and "PERMISSION_DENIED" in err_msg:
+                logger.warning(
+                    "Caller lacks MANAGE privilege for Unity Catalog grant (ensure pre-granted by admin): {} | {}",
+                    ddl,
                     err_msg,
                 )
                 continue
@@ -240,6 +251,7 @@ def run_bootstrap_catalog_and_backfill(
     *,
     catalog_s3_location: str | None = None,
     ingest_service_principal_id: str | None = None,
+    app_service_principal_id: str | None = None,
     sliced_thumbnails_dir: str | None = None,
     lookback_days: int = 30,
     purchase_seed_days: int = 90,
@@ -262,6 +274,7 @@ def run_bootstrap_catalog_and_backfill(
         config,
         catalog_s3_location=catalog_s3_location,
         ingest_service_principal_id=ingest_service_principal_id,
+        app_service_principal_id=app_service_principal_id,
     )
     now_utc = (reference_time or datetime.now(UTC)).astimezone(UTC)
     products, users = _materialize_dimension_tables(spark, config, now_utc=now_utc, num_users=num_users, seed=seed)
@@ -296,6 +309,7 @@ def run_bootstrap_catalog_and_backfill(
 @click.option("--catalog", default=resolve_default_catalog, show_default="RECOMMENDER_CATALOG or recommender_dev")
 @click.option("--catalog-s3-location", default=None, type=str)
 @click.option("--ingest-service-principal-id", default=None, type=str)
+@click.option("--app-service-principal-id", default=None, type=str)
 @click.option(
     "--sliced-thumbnails-dir",
     default=None,
@@ -318,6 +332,7 @@ def main(
     catalog: str,
     catalog_s3_location: str | None,
     ingest_service_principal_id: str | None,
+    app_service_principal_id: str | None,
     sliced_thumbnails_dir: str | None,
     lookback_days: int,
     purchase_seed_days: int,
@@ -333,6 +348,7 @@ def main(
         config=config,
         catalog_s3_location=catalog_s3_location,
         ingest_service_principal_id=ingest_service_principal_id,
+        app_service_principal_id=app_service_principal_id,
         sliced_thumbnails_dir=sliced_thumbnails_dir,
         lookback_days=lookback_days,
         purchase_seed_days=purchase_seed_days,

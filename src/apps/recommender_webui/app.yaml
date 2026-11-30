@@ -18,13 +18,14 @@ env:
   # Never fall back to in-memory mock data in Databricks Apps; fail closed if PGHOST is unbound.
   - name: USE_MOCK_BACKEND
     value: "false"
-  # Enforce full TLS certificate and hostname verification for Lakebase Postgres connections.
+  # Enforce TLS encryption for Lakebase Autoscaling Postgres connections.
   - name: PGSSLMODE
-    value: "verify-full"
+    value: "require"
   - name: PGDATABASE
     value: "databricks_postgres"
-  # Bound via resources.apps.recommender_webui_app.resources in databricks.yml (zero hardcoded env paths here).
-  - name: PGHOST
+  # Lakebase Autoscaling postgres resource auto-injects PGHOST/PGPORT/PGUSER/PGDATABASE;
+  # valueFrom: "database" resolves to the Lakebase endpoint path used for Postgres JWT credential minting.
+  - name: ENDPOINT_NAME
     valueFrom: "database"
   - name: PRODUCT_IMAGES_VOLUME_PATH
     valueFrom: "product-images-volume"

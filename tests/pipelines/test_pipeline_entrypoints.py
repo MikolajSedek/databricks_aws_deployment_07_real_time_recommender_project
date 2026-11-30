@@ -217,8 +217,20 @@ def test_build_enriched_event_stream_derives_event_timestamp_and_projects_mercha
     assert rows[0]["product_name"] != "PRD-002"
 
 
-def test_launch_realtime_carousel_stream_configures_native_lakebase_sink(mocker: MockerFixture) -> None:
-    """Verify launch_realtime_carousel_stream uses native format('postgresql') sink with documented options."""
+@pytest.mark.parametrize(
+    ("trigger_mode", "expected_trigger_kwargs"),
+    [
+        ("processing_time", {"processingTime": "2 seconds"}),
+        ("available_now", {"availableNow": True}),
+    ],
+    ids=["classic_processing_time", "serverless_available_now"],
+)
+def test_launch_realtime_carousel_stream_configures_native_lakebase_sink(
+    mocker: MockerFixture,
+    trigger_mode: str,
+    expected_trigger_kwargs: dict[str, Any],
+) -> None:
+    """Verify launch_realtime_carousel_stream configures native format('postgresql') sink and trigger mode."""
     fake_spark = mocker.MagicMock()
     fake_spark.read.table.return_value.collect.return_value = []
 
@@ -256,12 +268,14 @@ def test_launch_realtime_carousel_stream_configures_native_lakebase_sink(mocker:
         sink_mode="native",
         sink_batch_size=500,
         sink_batch_interval="100 milliseconds",
+        trigger_mode=trigger_mode,
         trigger_seconds=2,
     )
 
     assert result is fake_query
     fake_writer.format.assert_called_once_with("postgresql")
     fake_writer.outputMode.assert_called_once_with("update")
+    fake_writer.trigger.assert_called_once_with(**expected_trigger_kwargs)
     option_map = {call.args[0]: call.args[1] for call in fake_writer.option.call_args_list}
     assert option_map["endpoint"] == "recommender-oltp-dev.production.primary"
     assert option_map["database"] == "databricks_postgres"

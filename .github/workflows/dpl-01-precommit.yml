@@ -4,57 +4,53 @@ on:
   workflow_call:
     inputs:
       python_version:
-        description: 'Python version'
+        description: 'Python version for pre-commit toolchain'
         type: string
         required: false
-        default: '3.10'
+        default: '3.12'
 
 permissions:
   contents: read
-  id-token: write
-  pull-requests: write
 
 jobs:
   precommit:
-    name: Pre-commit Quality & Security Checks
+    name: Pre-commit Quality, Complexity & Security Checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
-      # Setup uv using official Astral GitHub action with lockfile caching
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v5
         with:
+          python-version: ${{ inputs.python_version }}
           enable-cache: true
           cache-dependency-glob: 'uv.lock'
 
-      # Cache Pre-commit Hook Environments (~/.cache/pre-commit)
       - name: Cache Pre-commit Environments
-        uses: actions/cache@v6
+        uses: actions/cache@v4
         with:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
           restore-keys: |
             pre-commit-${{ runner.os }}-
 
-      # Install project dependencies including dev extra (pre-commit, ruff, black, mypy, bandit, detect-secrets, yamllint)
-      - name: Install dependencies with uv
-        run: uv sync --frozen --all-extras
+      - name: Install Python Dev & App Dependencies
+        run: uv sync --frozen --extra app --extra dev
 
-      # Run pre-commit hooks via uv across all files
-      - name: Run Pre-commit Hooks
+      - name: Run Pre-commit Hooks (Lint, Format, Complexity, Typing, Security, Secrets)
         run: uv run pre-commit run --all-files
 
-      # Publish pre-commit step summary
-      - name: Add Pre-commit Summary to Job Summary
+      - name: Validate GitHub Actions Workflows with yamllint
+        run: uv run yamllint -c .yamllint.yml .github/workflows
+
+      - name: Publish Pre-commit Job Summary
         if: always()
         run: |
-          echo "### Pre-commit Quality & Security Checks" >> $GITHUB_STEP_SUMMARY
-          echo "- **Ruff Linter & Formatter**: Validated" >> $GITHUB_STEP_SUMMARY
-          echo "- **Black Code Formatter**: Validated" >> $GITHUB_STEP_SUMMARY
-          echo "- **Mypy Static Typing**: Validated" >> $GITHUB_STEP_SUMMARY
-          echo "- **Bandit Security Audit & Secret Detection**: Validated" >> $GITHUB_STEP_SUMMARY
-          echo "- **Yelp detect-secrets & AWS Key Detection**: Validated" >> $GITHUB_STEP_SUMMARY
-          echo "- **Interrogate Docstrings**: $\ge 95\%$ coverage" >> $GITHUB_STEP_SUMMARY
-          echo "- **Codespell & Yamllint**: Clean" >> $GITHUB_STEP_SUMMARY
+          echo "### Pre-commit Quality & Security Checks" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Python Runtime**: \`${{ inputs.python_version }}\` via \`uv\` lockfile" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Style & Formatting**: Ruff + Black (\`--line-length=120\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Function Complexity Guard**: \`scripts/check_function_complexity.py\` (<=70 lines, CC < 10)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Static Typing**: Mypy (\`src/python\`, \`tests\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Security & Secret Scanning**: Bandit + detect-secrets + detect-aws-credentials" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Docs & YAML**: Interrogate (>=95% docstrings), Codespell, Yamllint" >> "$GITHUB_STEP_SUMMARY"

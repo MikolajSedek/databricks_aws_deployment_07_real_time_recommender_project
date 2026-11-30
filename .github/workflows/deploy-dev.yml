@@ -1,4 +1,4 @@
-name: Deploy Dev Environment
+name: CI/CD - Dev Environment
 
 on:
   push:
@@ -9,13 +9,18 @@ on:
       - main
   workflow_dispatch:
     inputs:
-      target:
-        description: 'Target Databricks bundle environment (e.g. dev, prod)'
-        required: false
-        type: string
-        default: 'dev'
       auto_deploy:
-        description: 'Auto-deploy bundle after tests pass (subject to environment approval gates)'
+        description: 'Deploy bundle to dev after CI passes (requires dev environment approval if configured)'
+        required: false
+        type: boolean
+        default: true
+      deploy_app:
+        description: 'Also redeploy recommender-webui-dev Databricks App source'
+        required: false
+        type: boolean
+        default: false
+      run_bootstrap_job:
+        description: 'Also execute recommender_batch_bootstrap_and_train after deploy'
         required: false
         type: boolean
         default: false
@@ -23,45 +28,45 @@ on:
 permissions:
   contents: read
   id-token: write
-  pull-requests: write
 
 jobs:
-  # ============================================================================
-  # STEP 0: PRE-COMMIT CHECKS
-  # Runs code formatting, linting (ruff, black, mypy), secret scanning,
-  # docstring coverage (interrogate), spell checking, and yaml validation.
-  # ============================================================================
   precommit:
-    name: Pre-commit Quality & Security Checks
+    name: Step 0 - Quality, Complexity & Security
     uses: ./.github/workflows/dpl-01-precommit.yml
-    secrets: inherit
+    with:
+      python_version: '3.12'
 
-  # ============================================================================
-  # STEP 1: PYSPARK UNIT TESTING & COVERAGE
-  # Configures Java 17 Temurin VM and uv Python virtual environment to execute
-  # the pytest suite with local SparkSession and code coverage checks.
-  # ============================================================================
   test:
-    name: PySpark Unit Tests & Coverage
-    needs: [ precommit ]
+    name: Step 1 - PySpark, MLflow 3 & Streaming Tests
+    needs: [precommit]
     uses: ./.github/workflows/dpl-02-test.yml
-    secrets: inherit
     with:
-      python_version: '3.10'
+      python_version: '3.12'
       java_version: '17'
+      min_branch_coverage: '85'
 
-  # ============================================================================
-  # STEP 2: DATABRICKS ASSET BUNDLE DEPLOYMENT
-  # Validates bundle schema and deploys the Lakeflow Declarative Pipelines and
-  # multi-task workflows to the target Databricks workspace under GitHub
-  # Environment protection rules on main or when authorized via workflow_dispatch.
-  # ============================================================================
-  deploy:
-    name: Databricks Bundle Validate & Deploy
-    needs: [ test ]
-    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.auto_deploy == true)
+  validate-dev:
+    name: Step 2a - Bundle Validate (PR / Feature Branch)
+    needs: [test]
+    if: github.ref != 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.auto_deploy == true)
     uses: ./.github/workflows/dpl-03-deploy.yml
-    secrets: inherit
+    secrets: inherit  # pragma: allowlist secret
     with:
-      target: ${{ inputs.target || 'dev' }}
-      environment: ${{ inputs.target || 'dev' }}
+      target: 'dev'
+      environment: 'dev'
+      dry_run: true
+
+  deploy-dev:
+    name: Step 2b - Bundle Deploy (dev)
+    needs: [test]
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.auto_deploy == true)
+    uses: ./.github/workflows/dpl-03-deploy.yml
+    secrets: inherit  # pragma: allowlist secret
+    with:
+      target: 'dev'
+      environment: 'dev'
+      dry_run: false
+      deploy_app: ${{ inputs.deploy_app || false }}
+      run_bootstrap_job: ${{ inputs.run_bootstrap_job || false }}

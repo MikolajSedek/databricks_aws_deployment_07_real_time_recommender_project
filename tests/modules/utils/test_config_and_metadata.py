@@ -40,7 +40,7 @@ def test_default_config_fqns_and_catalog_constants(default_config: RecommenderPr
     assert "visual_cosine_sim" in RANKER_FEATURE_COLUMNS
     assert VISUAL_EMBEDDING_DEFAULT_BACKEND == "siglip"
     assert VISUAL_EMBEDDING_DEFAULT_MODEL == "google/siglip-base-patch16-224"
-    assert VISUAL_EMBEDDING_DEFAULT_REVISION == "7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed"
+    assert VISUAL_EMBEDDING_DEFAULT_REVISION == "7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed"  # pragma: allowlist secret
     assert default_config.visual_embedding_model_revision == VISUAL_EMBEDDING_DEFAULT_REVISION
     assert VISUAL_EMBEDDING_ANN_THRESHOLD == 50_000
     assert default_config.raw_events_fqn == "recommender_dev.bronze.raw_user_events"
@@ -106,6 +106,7 @@ def test_build_unity_catalog_bootstrap_ddls_includes_product_properties_and_zero
         config=default_config,
         catalog_s3_location="s3://example-bucket/unity-catalog/recommender_dev",
         ingest_service_principal_id="sp-ingest-app-id",
+        app_service_principal_id="sp-webui-app-id",
     )
     joined = "\n".join(ddls)
     assert "MANAGED LOCATION 's3://example-bucket/unity-catalog/recommender_dev'" in joined
@@ -121,6 +122,12 @@ def test_build_unity_catalog_bootstrap_ddls_includes_product_properties_and_zero
     assert "CREATE TABLE IF NOT EXISTS recommender_dev.ml_features.product_visual_similarity" in joined
     assert "CLUSTER BY (anchor_product_id, visual_rank)" in joined
     assert "GRANT SELECT, MODIFY ON TABLE recommender_dev.bronze.raw_user_events TO `sp-ingest-app-id`" in joined
+    assert "GRANT USE SCHEMA, CREATE MODEL, EXECUTE ON SCHEMA recommender_dev.ml_models TO `sp-ingest-app-id`" in joined
+    assert (
+        "GRANT READ VOLUME, WRITE VOLUME ON VOLUME recommender_dev.silver.streaming_checkpoints TO `sp-ingest-app-id`"
+        in joined
+    )
+    assert "GRANT READ VOLUME ON VOLUME recommender_dev.gold.product_images TO `sp-webui-app-id`" in joined
     # Lakeflow SDP owns silver.quarantined_user_events; bootstrap must not pre-create it as a plain Delta table
     assert "quarantined_user_events" not in joined
 
@@ -142,3 +149,5 @@ def test_build_lakebase_serving_ddls_creates_normalized_tables_with_product_prop
     assert "target_gender TEXT NOT NULL" in joined
     assert "target_age_group TEXT NOT NULL" in joined
     assert "unit_price_usd DOUBLE PRECISION NOT NULL" in joined
+    assert "GRANT USAGE ON SCHEMA public TO PUBLIC" in joined
+    assert "GRANT SELECT ON TABLE" in joined

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import click
 from loguru import logger
@@ -36,6 +36,7 @@ from src.python.modules.training.ranker_datasets import build_disjoint_ranking_f
 from src.python.modules.utils.config import CAROUSEL_SIZE, RecommenderProjectConfig, resolve_default_catalog
 from src.python.modules.utils.lakebase_auth import (
     DEFAULT_LAKEBASE_BRANCH_ID,
+    DEFAULT_LAKEBASE_ENDPOINT_ID,
     LakebaseTokenProvider,
     resolve_lakebase_host,
 )
@@ -142,16 +143,17 @@ def _materialize_similarity_feature_tables(
     p2p_ranked_df = score_candidates_with_champion_ranker(
         stage1_candidates_df, model_uri=model_uri, top_k=_PACKED_P2P_TOP_K
     )
-    if not isinstance(p2p_ranked_df, DataFrame):
+    if not hasattr(p2p_ranked_df, "write"):
         raise TypeError("Expected Spark DataFrame from score_candidates_with_champion_ranker.")
-    p2p_packed_df = pack_product_to_product_top30(p2p_ranked_df, top_k=_PACKED_P2P_TOP_K)
+    spark_p2p_ranked_df = cast(DataFrame, p2p_ranked_df)
+    p2p_packed_df = pack_product_to_product_top30(spark_p2p_ranked_df, top_k=_PACKED_P2P_TOP_K)
 
     logger.info("Persisting governed similarity and bestseller feature tables...")
     tables_to_persist = (
         (bestsellers_df, config.bestsellers_table),
         (subcat_sim_df, config.subcat_similarity_table),
         (cat_sim_df, config.cat_similarity_table),
-        (p2p_ranked_df, config.p2p_similarity_table),
+        (spark_p2p_ranked_df, config.p2p_similarity_table),
         (p2p_packed_df, config.p2p_packed_table),
     )
     for df, table_name in tables_to_persist:
@@ -177,6 +179,9 @@ def _warm_seed_lakebase_if_configured(
     ref_utc: datetime,
     lakebase_host: str | None,
     lakebase_database: str,
+    lakebase_project_id: str | None = None,
+    lakebase_branch_id: str = DEFAULT_LAKEBASE_BRANCH_ID,
+    lakebase_endpoint_id: str = DEFAULT_LAKEBASE_ENDPOINT_ID,
 ) -> None:
     """Warm-seed Lakebase Postgres serving snapshots and sync online dimensions when a host is configured."""
     resolved_pg_host = (lakebase_host or os.environ.get("PGHOST", "")).strip()
@@ -185,7 +190,11 @@ def _warm_seed_lakebase_if_configured(
         return
 
     logger.info("Beginning Lakebase warm-seeding and dimension sync on host '{}'...", resolved_pg_host)
-    token_provider = LakebaseTokenProvider()
+    token_provider = LakebaseTokenProvider(
+        project_id=lakebase_project_id,
+        branch_id=lakebase_branch_id,
+        endpoint_id=lakebase_endpoint_id,
+    )
     seed_rows = _collect_dict_rows(spark.table(config.table_fqn(config.silver_schema, config.initial_state_seed_view)))
     subcat_lookup, cat_lookup, bs_lookup = build_fallback_lookups_from_rows(
         _collect_dict_rows(subcat_sim_df),
@@ -297,6 +306,9 @@ def run_train_similarity_and_ranker(
     reference_time: datetime | None = None,
     lakebase_host: str | None = None,
     lakebase_database: str = DEFAULT_LAKEBASE_DATABASE,
+    lakebase_project_id: str | None = None,
+    lakebase_branch_id: str = DEFAULT_LAKEBASE_BRANCH_ID,
+    lakebase_endpoint_id: str = DEFAULT_LAKEBASE_ENDPOINT_ID,
 ) -> RankerTrainingOutcome:
     """Execute batch similarity engineering, MLflow 3 LGBMRanker HPO/governance, and optional Lakebase warm-seed."""
     ref_utc = reference_time or datetime.now(UTC)
@@ -335,6 +347,9 @@ def run_train_similarity_and_ranker(
         ref_utc=ref_utc,
         lakebase_host=lakebase_host,
         lakebase_database=lakebase_database,
+        lakebase_project_id=lakebase_project_id,
+        lakebase_branch_id=lakebase_branch_id,
+        lakebase_endpoint_id=lakebase_endpoint_id,
     )
     return outcome
 
@@ -348,6 +363,7 @@ def run_train_similarity_and_ranker(
 @click.option("--lakebase-host", default=None, type=str)
 @click.option("--lakebase-project-id", default=None, type=str)
 @click.option("--lakebase-branch-id", default=DEFAULT_LAKEBASE_BRANCH_ID, show_default=True)
+@click.option("--lakebase-endpoint-id", default=DEFAULT_LAKEBASE_ENDPOINT_ID, show_default=True)
 @click.option("--lakebase-database", default=DEFAULT_LAKEBASE_DATABASE, show_default=True)
 def main(
     catalog: str,
@@ -358,6 +374,7 @@ def main(
     lakebase_host: str | None = None,
     lakebase_project_id: str | None = None,
     lakebase_branch_id: str = DEFAULT_LAKEBASE_BRANCH_ID,
+    lakebase_endpoint_id: str = DEFAULT_LAKEBASE_ENDPOINT_ID,
     lakebase_database: str = DEFAULT_LAKEBASE_DATABASE,
 ) -> None:
     """Run batch similarity engineering, MLflow 3 LGBMRanker HPO/governance, and 2,000-user Lakebase warm-seed."""
@@ -383,6 +400,9 @@ def main(
         spark_parallelism=spark_parallelism,
         lakebase_host=resolved_host,
         lakebase_database=lakebase_database,
+        lakebase_project_id=lakebase_project_id,
+        lakebase_branch_id=lakebase_branch_id,
+        lakebase_endpoint_id=lakebase_endpoint_id,
     )
     logger.info("Training complete: version={}, alias=@{}", outcome.model_version, outcome.promoted_alias)
     click.echo(

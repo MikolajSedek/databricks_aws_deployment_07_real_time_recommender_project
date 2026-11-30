@@ -162,7 +162,7 @@ After deploying, the same `lakeview` subcommands manage the dashboard's lifecycl
 # prefixes.
 databricks lakeview create \
   --display-name "My Dashboard" \
-  --warehouse-id "abc123def456" \
+  --warehouse-id "<warehouse-id>" \
   --dataset-catalog "my_catalog" \
   --dataset-schema "my_schema" \
   --serialized-dashboard "$(cat dashboard.json)" \

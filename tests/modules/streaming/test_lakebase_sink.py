@@ -209,10 +209,11 @@ def test_open_lakebase_connection_enforces_tls_and_identity(
     monkeypatch: pytest.MonkeyPatch,
     mocker: MockerFixture,
 ) -> None:
-    """Verify Lakebase connection requires real DB identity and enforces sslmode=verify-full + timeout."""
+    """Verify Lakebase connection requires real DB identity and enforces TLS sslmode=require + timeout."""
     monkeypatch.delenv("PGUSER", raising=False)
     monkeypatch.delenv("DATABRICKS_CLIENT_ID", raising=False)
     monkeypatch.delenv("PGSSLMODE", raising=False)
+    mocker.patch("src.python.modules.utils.lakebase_auth._resolve_workspace_current_user", return_value="")
     provider = LakebaseTokenProvider(token_fetcher=lambda: "mock-oauth-token")
 
     with pytest.raises(ValueError, match="db_user, PGUSER, or DATABRICKS_CLIENT_ID"):
@@ -230,8 +231,8 @@ def test_open_lakebase_connection_enforces_tls_and_identity(
         port=5432,
         dbname="databricks_postgres",
         user="sp-streaming-id",
-        password="mock-oauth-token",
-        sslmode="verify-full",
+        password="mock-oauth-token",  # pragma: allowlist secret
+        sslmode="require",
         connect_timeout=10,
         application_name="recommender_streaming_sink",
         options="-c statement_timeout=30000",

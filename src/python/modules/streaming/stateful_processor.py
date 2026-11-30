@@ -52,12 +52,30 @@ _MAP_TS_VAL_SCHEMA = StructType([StructField("ts_ms", LongType(), nullable=False
 _MAP_STATUS_VAL_SCHEMA = StructType([StructField("status", StringType(), nullable=False)])
 
 
+def _is_missing_scalar(value: Any) -> bool:
+    """Return True for None or scalar NaN/pd.NA values without triggering NumPy array truthiness errors."""
+    if value is None:
+        return True
+    if isinstance(value, (list, tuple, set, dict)):
+        return False
+    if hasattr(value, "__len__") and not isinstance(value, (str, bytes)):
+        return False
+    return bool(pd.isna(value))
+
+
+def _coerce_id_list(raw_values: Any) -> list[str]:
+    """Convert Arrow/NumPy arrays, Python sequences, or nulls safely into a list of string IDs."""
+    if _is_missing_scalar(raw_values):
+        return []
+    return [str(item) for item in list(raw_values) if not _is_missing_scalar(item)]
+
+
 def _parse_packed_candidates(packed_raw: Any) -> list[dict[str, Any]] | None:
-    """Unpack Stage-2 P2P candidates attached by the 1:1 stream-static join."""
-    if packed_raw is None:
+    """Unpack Stage-2 P2P candidates attached by the 1:1 stream-static join (Arrow/NumPy safe)."""
+    if _is_missing_scalar(packed_raw):
         return None
     parsed_cands = json.loads(packed_raw) if isinstance(packed_raw, str) else list(packed_raw)
-    return [c if isinstance(c, dict) else dict(c) for c in parsed_cands]
+    return [c if isinstance(c, dict) else dict(c) for c in parsed_cands if c is not None]
 
 
 def _build_recent_event_record(
@@ -69,8 +87,20 @@ def _build_recent_event_record(
     ts_ms: int,
 ) -> dict[str, Any]:
     """Build a normalized recent-event dictionary for RocksDB and Lakebase serving."""
-    unit_price = round(float(rec.get("unit_price_usd") or 0.0), 2)
-    price_category = str(rec.get("price_category") or classify_price_category(unit_price))
+    unit_price_raw = rec.get("unit_price_usd")
+    unit_price = round(0.0 if _is_missing_scalar(unit_price_raw) else float(unit_price_raw), 2)
+    price_cat_raw = rec.get("price_category")
+    price_category = (
+        classify_price_category(unit_price)
+        if _is_missing_scalar(price_cat_raw) or not str(price_cat_raw)
+        else str(price_cat_raw)
+    )
+    points_raw = rec.get("event_points")
+    event_points = (
+        float(EVENT_POINTS.get(evt_type, _DEFAULT_EVENT_POINTS))
+        if _is_missing_scalar(points_raw)
+        else float(points_raw)
+    )
     return {
         "event_id": event_id,
         "product_id": pid,
@@ -85,7 +115,7 @@ def _build_recent_event_record(
         "price_category": price_category,
         "image_volume_path": str(rec.get("image_volume_path", "")),
         "event_type": evt_type,
-        "event_points": float(rec.get("event_points") or EVENT_POINTS.get(evt_type, _DEFAULT_EVENT_POINTS)),
+        "event_points": event_points,
         "event_timestamp_ms": ts_ms,
     }
 
@@ -187,18 +217,27 @@ class UserRecommenderStatefulProcessor(_BaseStatefulProcessor):  # type: ignore[
             return
         row = initialState.iloc[0]
 
-        purchased_ids = list(row.get("purchased_90d_product_ids") or [])
+        seed_ts_raw = row.get("seed_ts_ms", 0)
+        seed_ts_ms = 0 if _is_missing_scalar(seed_ts_raw) else int(seed_ts_raw)
+
+        purchased_ids = _coerce_id_list(row.get("purchased_90d_product_ids"))
         for pid in purchased_ids:
-            self._purchased_90d_state.updateValue((str(pid),), (int(row.get("seed_ts_ms", 0)),))
+            self._purchased_90d_state.updateValue((pid,), (seed_ts_ms,))
 
-        cart_wl_ids = list(row.get("active_cart_wishlist_product_ids") or [])
+        cart_wl_ids = _coerce_id_list(row.get("active_cart_wishlist_product_ids"))
         for pid in cart_wl_ids:
-            self._cart_wishlist_state.updateValue((str(pid),), ("ACTIVE",))
+            self._cart_wishlist_state.updateValue((pid,), ("ACTIVE",))
 
-        recent_json = str(row.get("recent_events_20_json") or "[]")
+        recent_raw = row.get("recent_events_20_json")
+        recent_json = "[]" if _is_missing_scalar(recent_raw) or not str(recent_raw) else str(recent_raw)
         self._recent_events_state.update((recent_json,))
 
-        meta_json = str(row.get("initial_carousel_meta_json") or json.dumps({"version": 1, "prev_ranks": {}}))
+        meta_raw = row.get("initial_carousel_meta_json")
+        meta_json = (
+            json.dumps({"version": 1, "prev_ranks": {}})
+            if _is_missing_scalar(meta_raw) or not str(meta_raw)
+            else str(meta_raw)
+        )
         self._carousel_meta_state.update((meta_json,))
         logger.debug(
             "Hydrated RocksDB initialState for user_id='{}' (purchased_90d={}, cart_wishlist={}).",

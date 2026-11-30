@@ -1,4 +1,4 @@
-# GitHub Actions CI/CD Deployment Workflows
+# GitHub Actions CI/CD Deployment Workflows (Dev Environment Only)
 
 [![GitHub Actions](https://img.shields.io/badge/GitHub_Actions-CI%2FCD-2088FF?logo=github-actions)](https://docs.github.com/en/actions)
 [![Databricks](https://img.shields.io/badge/Databricks-Asset_Bundles_(DAB)-FF3621?logo=databricks)](https://docs.databricks.com/dev-tools/bundles/index.html)
@@ -12,16 +12,15 @@
 ## 1. Executive Summary
 
 - **Purpose & Scope**:
-  This directory contains the GitHub Actions automation pipelines powering continuous integration, automated testing, and continuous delivery for **Databricks Lakeflow Declarative Pipelines, Data Vault 2.0, Kimball Dimensional Data Warehouse (DWH), and Databricks Labs DQX Data Quality Framework**.
-- **Three-Tier Modular Architecture**:
-  The CI/CD pipeline decomposes execution into three decoupled, reusable stages:
-  1. **Step 0 — Pre-commit Quality & Security Checks** ([`dpl-01-precommit.yml`](./dpl-01-precommit.yml)): Runs syntax hygiene, code formatting (Black), modern linting (Ruff), static typing (Mypy), security vulnerability scanning (Bandit), docstring coverage (Interrogate $\ge 95\%$), spelling, and YAML validation.
-  2. **Step 1 — PySpark Unit Testing & Coverage** ([`dpl-02-test.yml`](./dpl-02-test.yml)): Configures Eclipse Temurin JDK 17 and an isolated `uv` virtual environment to execute the complete 9-suite PySpark unit test suite locally on ephemeral runners, verifies Python wheel build packaging (`uv build --wheel`), and exports code coverage reports.
-  3. **Step 2 — Databricks Asset Bundle Deployment** ([`dpl-03-deploy.yml`](./dpl-03-deploy.yml)): Deploys the Python wheel artifact, Lakeflow Declarative Pipelines, and multi-task Databricks Workflows to target Databricks workspaces using the official Databricks CLI and OAuth Service Principal authentication, protected by GitHub Environment approval gates.
+  This directory contains the GitHub Actions CI/CD automation pipelines for the **Enterprise Real-Time E-Commerce Recommender on Databricks AWS** (`databricks_realtime_recommender`), managing quality gates, local PySpark/MLflow/Streaming/WebUI test suites, and **Databricks Asset Bundle (DAB)** deployments strictly to the **`dev`** environment.
+- **Three-Tier Reusable Architecture**:
+  1. **Step 0 — Pre-commit Quality, Complexity & Security** ([`dpl-01-precommit.yml`](./dpl-01-precommit.yml)): Runs Ruff, Black (`--line-length=120`), Mypy, `scripts/check_function_complexity.py` ($\le 70$ lines/function, McCabe CC $< 10$), Bandit, `detect-secrets`, `detect-aws-credentials`, Interrogate ($\ge 95\%$ docstrings), Codespell, and `yamllint` across `.github/workflows` and bundle YAML files.
+  2. **Step 1 — PySpark, MLflow 3, Streaming & WebUI Unit Tests** ([`dpl-02-test.yml`](./dpl-02-test.yml)): Configures Eclipse Temurin JDK 17 and Python `3.12` via `uv sync --frozen --extra app --extra dev` (skipping multi-GB local vision extras), verifies `uv build --wheel` filename parity with `databricks.yml`, executes the standalone Databricks App isolated-import smoke test (`src/apps/recommender_webui`), and runs parallel `pytest -n 4 --dist=loadgroup --cov=src/python --cov-branch --cov-fail-under=85`.
+  3. **Step 2 — Databricks Asset Bundle Validate & Deploy (`dev` Only)** ([`dpl-03-deploy.yml`](./dpl-03-deploy.yml)): Enforces a hard `dev`-only guard, authenticates via OAuth M2M Service Principal environment variables (`DATABRICKS_HOST`, `DATABRICKS_CLIENT_ID`, `DATABRICKS_CLIENT_SECRET`), validates `databricks.yml` (`dry_run: true` on PRs/feature branches), deploys to `dev` under GitHub `dev` Environment gates and concurrency locks, and optionally deploys `recommender-webui-dev` or triggers `recommender_batch_bootstrap_and_train`.
 - **Root Orchestrator**:
-  [`deploy-dev.yml`](./deploy-dev.yml) coordinates all three stages across pull requests, branch pushes, and authorized manual dispatches.
-- **Why AWS Credentials Are NOT Required**:
-  Unlike infrastructure provisioning repositories (such as `04_unity_catalog` where Terraform provisions AWS IAM roles, KMS keys, and S3 buckets directly via AWS APIs), this repository operates exclusively as a **Databricks Asset Bundle (DAB)**. The Databricks CLI communicates solely with the Databricks Workspace REST API (`https://<your-databricks-workspace-url>`). All underlying AWS storage and compute access is managed transparently by the Databricks Serverless control plane and Unity Catalog metastore storage credentials. Consequently, **no AWS IAM credentials, access keys, or STS tokens are needed in this CI/CD pipeline**.
+  [`deploy-dev.yml`](./deploy-dev.yml) coordinates all three stages for pushes, pull requests to `main`, and manual dispatches.
+- **Zero AWS IAM Keys Required in CI/CD**:
+  This repository deploys exclusively through the Databricks Workspace REST API (`databricks bundle validate` / `deploy` / `run`). Underlying AWS S3 storage access and compute provisioning are governed by Unity Catalog Storage Credentials and Serverless/Lakebase control planes; no AWS IAM access keys or STS tokens are stored in GitHub Actions.
 
 ---
 
@@ -36,27 +35,30 @@ flowchart TD
     classDef gate fill:#FFF3E0,stroke:#E65100,stroke-width:1.5px,color:#BF360C;
     classDef finish fill:#E8F5E9,stroke:#2E7D32,stroke-width:1.5px,color:#1B5E20;
 
-    Trigger["Push (All Branches) / PR (main) / Dispatch"]:::trigger
-    Precommit["Step 0: dpl-01-precommit.yml<br/>(Ruff, Black, Mypy, Bandit, Interrogate, Secrets)"]:::stage
-    UnitTest["Step 1: dpl-02-test.yml<br/>(Java 17 JDK, uv, PySpark Pytest Suite, Wheel Build, Coverage)"]:::stage
-    Gate["Environment Gate: dev<br/>(Required Reviewers Approval)"]:::gate
-    Deploy["Step 2: dpl-03-deploy.yml<br/>(Databricks CLI Bundle Validate & Deploy)"]:::stage
-    Done["Deployment Complete<br/>(Lakeflow Pipelines & Workflow Jobs Active)"]:::finish
+    Trigger["Push (All Branches) / PR (main) / Manual Dispatch"]:::trigger
+    Precommit["Step 0: dpl-01-precommit.yml<br/>(Ruff, Black, Mypy, Complexity, Bandit, Secrets, Yamllint)"]:::stage
+    UnitTest["Step 1: dpl-02-test.yml<br/>(JDK 17, uv, Wheel Parity, App Isolation, Pytest >=85% Branch Cov)"]:::stage
+    ValidateOnly["Step 2a: dpl-03-deploy.yml (dry_run: true)<br/>PR / Feature Branch Bundle Schema Validation (dev)"]:::stage
+    EnvGate["GitHub Environment Gate: dev<br/>(Optional Required Reviewers Approval)"]:::gate
+    Deploy["Step 2b: dpl-03-deploy.yml (dry_run: false)<br/>Bundle Validate + Deploy (dev) + Optional App/Bootstrap"]:::stage
+    Done["Dev Deployment Complete<br/>(Lakebase, UC Volumes, SDP, Jobs, Private Dash App)"]:::finish
 
     Trigger --> Precommit
     Precommit --> UnitTest
-    UnitTest --> Gate
-    Gate -->|"Approved (main branch / dispatch)"| Deploy
+    UnitTest -->|"PR / Feature Branch"| ValidateOnly
+    UnitTest -->|"main / Approved Dispatch"| EnvGate
+    EnvGate -->|"Approved"| Deploy
     Deploy --> Done
 ```
 
-### 2.2 Trigger & Branching Strategy
+### 2.2 Trigger & Branching Matrix
 
-| Event | Target Branches | Workflow | Pre-commit Phase | PySpark Testing Phase | Deployment Phase |
-|:---|:---:|:---|:---:|:---:|:---:|
-| `push` | Any branch (`**`) | `deploy-dev.yml` | **Yes** | **Yes** (9 Test Suites + Coverage) | **No** (Skipped on feature branches; executes on `main` under approval gates) |
-| `pull_request` | `main` | `deploy-dev.yml` | **Yes** | **Yes** (Summary posted to Job Summary) | **No** (Gated; deployment executes upon PR merge to `main`) |
-| `workflow_dispatch` | Selected branch | `deploy-dev.yml` | **Yes** | **Yes** | Runs if on `main` or if `auto_deploy: true` (gated by Environment Approval) |
+| Workflow | Trigger Event | Branch Scope | Pre-commit | Unit Tests & Wheel | Bundle Validate (`dry_run`) | Bundle Deploy (`dev`) |
+|:---|:---|:---|:---:|:---:|:---:|:---:|
+| [`deploy-dev.yml`](./deploy-dev.yml) | `push` | Feature branches (`**` != `main`) | Yes | Yes | Yes (`dev`) | No |
+| [`deploy-dev.yml`](./deploy-dev.yml) | `pull_request` | Target `main` | Yes | Yes | Yes (`dev`) | No |
+| [`deploy-dev.yml`](./deploy-dev.yml) | `push` | `main` | Yes | Yes | Integrated | Yes (`dev` env gate) |
+| [`deploy-dev.yml`](./deploy-dev.yml) | `workflow_dispatch` | Selected branch | Yes | Yes | If `auto_deploy: false` | If `auto_deploy: true` |
 
 ---
 
@@ -67,112 +69,102 @@ graph TD
     classDef root fill:#ECEFF1,stroke:#37474F,stroke-width:2px,color:#212121;
     classDef subwf fill:#E8F5E9,stroke:#2E7D32,stroke-width:1.5px,color:#1B5E20;
 
-    DeployDev["<b>deploy-dev.yml</b><br/>(Root Orchestrator)"]:::root
-    Precommit["<b>dpl-01-precommit.yml</b><br/>(Quality & Security Checks)"]:::subwf
-    UnitTest["<b>dpl-02-test.yml</b><br/>(PySpark Unit Tests & Coverage)"]:::subwf
-    Deploy["<b>dpl-03-deploy.yml</b><br/>(Databricks Bundle Validate & Deploy)"]:::subwf
+    Dev["<b>deploy-dev.yml</b><br/>(CI + Dev CD Orchestrator)"]:::root
+    Precommit["<b>dpl-01-precommit.yml</b><br/>(Quality, Complexity & Security)"]:::subwf
+    UnitTest["<b>dpl-02-test.yml</b><br/>(PySpark, MLflow, WebUI Tests)"]:::subwf
+    Deploy["<b>dpl-03-deploy.yml</b><br/>(DAB Validate & Deploy - dev Only)"]:::subwf
 
-    DeployDev -->|"job: precommit"| Precommit
-    DeployDev -->|"job: test"| UnitTest
-    DeployDev -->|"job: deploy"| Deploy
+    Dev -->|"job: precommit"| Precommit
+    Dev -->|"job: test"| UnitTest
+    Dev -->|"job: validate-dev / deploy-dev"| Deploy
 ```
 
 ---
 
 ## 4. Workflow Inventory
 
-| Workflow File | Trigger Type | Primary Role | Key Inputs / Defaults |
+| Workflow File | Trigger Type | Primary Role | Key Inputs & Defaults |
 |:---|:---:|:---|:---|
-| [`deploy-dev.yml`](./deploy-dev.yml) | `push`, `pull_request`, `workflow_dispatch` | Unified pipeline coordinating pre-commit checks, unit testing, and gated bundle deployment | `target: dev`, `auto_deploy: false` |
-| [`dpl-01-precommit.yml`](./dpl-01-precommit.yml) | `workflow_call` | Runs linting, syntax formatting, static typing, and multi-engine security scans | `python_version: 3.10` |
-| [`dpl-02-test.yml`](./dpl-02-test.yml) | `workflow_call` | Sets up Java 17 + uv, validates wheel building, and runs full PySpark test suite with coverage | `python_version: 3.10`, `java_version: 17` |
-| [`dpl-03-deploy.yml`](./dpl-03-deploy.yml) | `workflow_call` | Configures Databricks CLI + uv, validates bundle schema, and deploys DAB resources under environment gates | `target: dev`, `environment: dev`, `databricks_cli_version: latest` |
+| [`deploy-dev.yml`](./deploy-dev.yml) | `push`, `pull_request`, `workflow_dispatch` | Shift-left CI + PR `dry_run` validate + `main`/manual `dev` deploy | `auto_deploy: true`, `deploy_app: false`, `run_bootstrap_job: false` |
+| [`dpl-01-precommit.yml`](./dpl-01-precommit.yml) | `workflow_call` | Lint, formatting, complexity guard, Mypy, Bandit, secret scan, `yamllint` | `python_version: '3.12'` |
+| [`dpl-02-test.yml`](./dpl-02-test.yml) | `workflow_call` | JDK 17 + `uv`, wheel parity, App isolation test, parallel Pytest + coverage | `python_version: '3.12'`, `java_version: '17'`, `min_branch_coverage: '85'` |
+| [`dpl-03-deploy.yml`](./dpl-03-deploy.yml) | `workflow_call` | `dev`-only Databricks CLI validate/deploy with OAuth M2M secrets & concurrency lock | `target: 'dev'`, `environment: 'dev'`, `dry_run: false`, `deploy_app: false`, `run_bootstrap_job: false` |
 
 ---
 
-## 5. Environment & Virtual Env Toolchain Plugins
+## 5. GitHub Actions Toolchain & Versions
 
-To ensure rapid, deterministic, and isolated pipeline runs, official and hardened actions are employed:
-
-| Plugin / Action | Source / Version | Purpose in Pipeline |
+| Plugin / Action | Version | Purpose |
 |:---|:---|:---|
-| **Repository Checkout** | `actions/checkout@v7` | Checks out repository source code and commit history under minimal read permissions. |
-| **Java JDK Setup** | `actions/setup-java@v4` | Installs Eclipse Temurin JDK 17 to provide the Java Virtual Machine runtime required by PySpark local driver execution. |
-| **Python Package & Virtualenv Manager** | `astral-sh/setup-uv@v10.3.3` | High-performance Python package manager with lockfile (`uv.lock`) caching and native wheel builder (`uv build --wheel`). |
-| **Pre-commit Environment Cache** | `actions/cache@v6` | Persists pre-commit hook virtual environments in `~/.cache/pre-commit` keyed by `.pre-commit-config.yaml`. |
-| **Databricks CLI Setup** | `databricks/setup-cli@main` | Installs the modern Databricks CLI binary and exposes `databricks bundle validate` and `deploy` commands. |
-| **Artifact Uploader** | `actions/upload-artifact@v4` | Uploads test coverage reports (`coverage.xml`) for inspection and audit retention. |
+| `actions/checkout` | `@v4` | Checks out repository source with minimal `contents: read` permission. |
+| `actions/setup-java` | `@v4` | Installs Eclipse Temurin JDK 17 for local PySpark driver JVM execution. |
+| `astral-sh/setup-uv` | `@v5` | Installs `uv` with Python `3.12` and lockfile (`uv.lock`) dependency caching. |
+| `actions/cache` | `@v4` | Persists `~/.cache/pre-commit` keyed by `.pre-commit-config.yaml`. |
+| `databricks/setup-cli` | `@main` | Installs modern Databricks CLI for `databricks bundle validate` / `deploy` / `run`. |
+| `actions/upload-artifact` | `@v4` | Retains `coverage.xml` (`recommender-test-coverage`) for 7 days. |
 
 ---
 
-## 6. Required Secrets and Variables
+## 6. Required GitHub Environment Secrets & Variables (`dev`)
 
-Configure the following secrets in GitHub (**Settings** $\rightarrow$ **Secrets and variables** $\rightarrow$ **Actions**):
+Configure a GitHub Environment named **`dev`** under **Settings** $\rightarrow$ **Environments**.
 
-### 6.1 Databricks Platform Secrets
+### 6.1 Environment Secrets (Mandatory)
 
-| Secret Name | Required | Description | Example / Format |
+| Secret Name | Required | Description | Format / Notes |
 |:---|:---:|:---|:---|
-| `DATABRICKS_HOST` | **Yes** | Workspace URL for the target environment | `https://<your-databricks-workspace-url>` |
-| `DATABRICKS_ACCOUNT_ID` | **Yes** | Databricks Account ID (UUID format) | `<databricks-account-id>` |
-| `DATABRICKS_CLIENT_ID` | **Yes** | OAuth Service Principal Application ID | `<service-principal-client-id>` |
-| `DATABRICKS_CLIENT_SECRET` | **Yes** | OAuth Service Principal Secret | Sensitive OAuth secret string |
-| `DATABRICKS_TOKEN` | Optional | Databricks Personal Access Token (PAT) as alternative auth | `dapi...` |
+| `DATABRICKS_HOST` | **Yes** | Target `dev` Databricks Workspace URL | `https://dbc-xxxxxxxx-xxxx.cloud.databricks.com` |
+| `DATABRICKS_CLIENT_ID` | **Yes** | OAuth M2M Service Principal Application UUID | `<service-principal-client-id>` (or `DATABRICKS_SERVICE_PRINCIPAL_ID`) |
+| `DATABRICKS_CLIENT_SECRET` | **Yes** | OAuth M2M Service Principal Secret | Sensitive OAuth secret (or `DATABRICKS_SERVICE_PRINCIPAL_SECRET`) |
+| `DATABRICKS_ACCOUNT_ID` | Recommended | Databricks Account UUID | Required for account-level Lakebase/SP operations |
 
-> [!NOTE]
-> The workflows also support `DATABRICKS_SERVICE_PRINCIPAL_ID` and `DATABRICKS_SERVICE_PRINCIPAL_SECRET` as alternative secret names.
+> [!CAUTION]
+> Never store plaintext Databricks OAuth secrets, PAT tokens, or AWS keys in repository files (`databricks.yml`, `app.yaml`, `.mcp.json`, scripts, or docs). All credentials must come exclusively from GitHub `dev` Environment Secrets or Databricks Secret Scopes.
 
-### 6.2 GitHub Environment Configuration
+### 6.2 Environment Variables (Optional Non-Secret Bundle Overrides)
 
-To enable manual review protection before applying bundle deployments to Databricks:
-1. Navigate to **Settings** $\rightarrow$ **Environments** in your GitHub repository.
-2. Click **New environment** and enter name: `dev`.
-3. Under **Deployment protection rules**, enable **Required reviewers** and assign designated data platform engineers / reviewers.
-4. (Optional) Under **Deployment branches**, restrict deployment to `main` only.
+`dpl-03-deploy.yml` maps GitHub `dev` Environment Variables directly to `BUNDLE_VAR_*` overrides:
+
+| GitHub Variable | Mapped DAB Variable | Example / Purpose |
+|:---|:---|:---|
+| `DEPLOY_SERVICE_PRINCIPAL_ID` | `deploy_service_principal_id` | Service Principal Application UUID (defaults to `DATABRICKS_CLIENT_ID` if unset) |
+| `ZEROBUS_SERVER_ENDPOINT` | `zerobus_server_endpoint` | `https://<workspace-id>.zerobus.<region>.cloud.databricks.com` |
+| `TRACE_WAREHOUSE_ID` | `trace_warehouse_id` | Serverless SQL Warehouse ID for UC OpenTelemetry trace queries |
+| `LAKEBASE_HOST` | `lakebase_host` | Lakebase Autoscaling Postgres endpoint hostname (auto-discovered if empty) |
+| `STREAMING_PAUSE_STATUS` | `streaming_pause_status` | `PAUSED` (scale-to-zero dev default) or `UNPAUSED` |
 
 ---
 
-## 7. Local Developer Runbook
+## 7. Local Developer Parity Commands
 
-Before opening a pull request, run the exact same checks locally using `uv`:
+Run the exact same checks locally before opening a pull request:
 
 ```bash
-# 1. Synchronize frozen dependencies
-uv sync --frozen
+# 1. Install locked dev & app dependencies (no multi-GB vision extras needed for CI parity)
+uv sync --frozen --extra app --extra dev
 
-# 2. Run all pre-commit hooks (formatting, linting, typing, security)
+# 2. Run all pre-commit hooks (Ruff, Black, Mypy, complexity guard, Bandit, secrets, codespell, yamllint)
 uv run pre-commit run --all-files
+uv run yamllint -c .yamllint.yml .github/workflows databricks.yml
 
-# 3. Verify wheel packaging
+# 3. Build wheel & run parallel Pytest suite with branch coverage gate (>= 85%)
 uv build --wheel
+uv run pytest -v -n 4 --dist=loadgroup --cov=src/python --cov-branch --cov-fail-under=85 tests/
 
-# 4. Run PySpark unit tests with coverage
-uv run pytest -v --cov=src/python --cov-report=term-missing tests/
-
-# 5. Validate Databricks Asset Bundle (DAB)
-databricks bundle validate --target dev
-
-# 6. Deploy bundle to dev workspace
-databricks bundle deploy --target dev
+# 4. Validate & deploy Databricks Asset Bundle (always pass --profile dev locally)
+export BUNDLE_VAR_deploy_service_principal_id="<deploy-service-principal-id>"
+databricks bundle validate --target dev --profile dev
+databricks bundle deploy --target dev --profile dev
 ```
 
 ---
 
-## 8. Authoritative Links and Resources
+## 8. Internal References
 
-### 8.1 Official Documentation
-- [GitHub Actions Documentation](https://docs.github.com/en/actions) - Definitive guide for GitHub Actions workflows.
-- [Databricks Asset Bundles (DAB)](https://docs.databricks.com/dev-tools/bundles/index.html) - Official Databricks bundles reference.
-- [Databricks Setup CLI GitHub Action](https://github.com/databricks/setup-cli) - Official installer action for Databricks CLI.
-- [Astral Setup uv Action](https://github.com/astral-sh/setup-uv) - Fast Python package and tool installer action.
-- [Adoptium Eclipse Temurin Setup Java Action](https://github.com/actions/setup-java) - Official Java runtime installer action.
-- [PySpark Documentation](https://spark.apache.org/docs/latest/api/python/) - PySpark API reference.
-
-### 8.2 Internal References
-- [Root Deployment Pipeline](./deploy-dev.yml)
-- [Pre-commit Quality & Security Workflow](./dpl-01-precommit.yml)
-- [PySpark Unit Testing & Coverage Workflow](./dpl-02-test.yml)
-- [Databricks Asset Bundle Deployment Workflow](./dpl-03-deploy.yml)
+- [Project README](../../README.md)
+- [Architecture Specification](../../ARCHITECTURE.md)
 - [Databricks Asset Bundle Manifest](../../databricks.yml)
-- [PyProject Manifest](../../pyproject.toml)
+- [Unity Catalog DDLs & Grants](../../sql/01_unity_catalog_ddls_and_grants.sql)
+- [Lakebase Postgres DDLs & Grants](../../sql/02_lakebase_postgres_ddls_and_grants.sql)
 - [Pre-commit Configuration](../../.pre-commit-config.yaml)
+- [Yamllint Configuration](../../.yamllint.yml)

@@ -321,13 +321,18 @@ def _fill_tier2_subcat(
     same_subcat_weight: float = DEFAULT_SAME_SUBCAT_WEIGHT,
     min_sim_floor: float = DEFAULT_MIN_SIMILARITY_FLOOR,
 ) -> None:
-    """Fill remaining slots using Tier 2 Subcategory similarity bestsellers."""
+    """Fill remaining slots using interacted-subcategory bestsellers first, then similar subcategories.
+
+    When the latest event is `PRODUCT_PURCHASED`, skips the purchased subcategory so post-purchase
+    recommendations cascade directly to complementary/similar subcategories.
+    """
     target_subcats: list[tuple[str, float, str]] = []
+    if not latest_was_purchase:
+        for anchor_sc in anchor_subcats:
+            target_subcats.append((anchor_sc, same_subcat_weight, f"Top bestseller in {anchor_sc}"))
     for anchor_sc in anchor_subcats:
         for sim_sc, sim_score in subcat_sim_lookup.get(anchor_sc, []):
             target_subcats.append((sim_sc, float(sim_score), f"Top bestseller in related {sim_sc}"))
-        if not latest_was_purchase:
-            target_subcats.append((anchor_sc, same_subcat_weight, f"Top bestseller in {anchor_sc}"))
 
     _fill_taxonomy_bestsellers(
         try_add_fn=try_add_fn,
@@ -350,12 +355,13 @@ def _fill_tier3_cat(
     same_cat_weight: float = DEFAULT_SAME_CAT_WEIGHT,
     min_sim_floor: float = DEFAULT_MIN_SIMILARITY_FLOOR,
 ) -> None:
-    """Fill remaining slots using Tier 3 Category similarity bestsellers."""
-    target_cats: list[tuple[str, float, str]] = []
+    """Fill remaining slots using interacted-category bestsellers first, then similar categories."""
+    target_cats: list[tuple[str, float, str]] = [
+        (anchor_cat, same_cat_weight, f"Popular in {anchor_cat}") for anchor_cat in anchor_cats
+    ]
     for anchor_cat in anchor_cats:
         for sim_cat, sim_score in cat_sim_lookup.get(anchor_cat, []):
             target_cats.append((sim_cat, float(sim_score), f"Popular in related department {sim_cat}"))
-        target_cats.append((anchor_cat, same_cat_weight, f"Popular in {anchor_cat}"))
 
     _fill_taxonomy_bestsellers(
         try_add_fn=try_add_fn,

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from loguru import logger
 from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
@@ -17,6 +16,9 @@ from src.python.modules.utils.config import (
     RECENT_EVENTS_WINDOW_SIZE,
     resolve_default_catalog,
 )
+from src.python.modules.utils.logging_compat import get_compat_logger
+
+logger = get_compat_logger(__name__)
 
 _CLEANED_SILVER_EVENT_COLUMNS: tuple[str, ...] = (
     "event_id",
