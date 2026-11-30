@@ -89,11 +89,7 @@ mlflow.db
 mlflow.db-*
 spark-warehouse/
 
-# Local Gemini 3x3 raw PNG grids & sliced WebP thumbnails (uploaded to UC Managed Volume)
-assets/raw_grids/*
-!assets/raw_grids/.gitkeep
-assets/sliced_thumbnails/*
-!assets/sliced_thumbnails/.gitkeep
+
 
 # Removed / unused AI assistants
 .claude/
