@@ -23,7 +23,7 @@ parent: databricks-core
 - **MUST** prefer composition (via `typing.Protocol` interfaces) over class inheritance
 - **MUST** use Pydantic models or Pydantic dataclasses (`from pydantic.dataclasses import dataclass`) for contracts and configs
 - **MUST** prefer prototype cloning (`dataclasses.replace`, `.clone()`) over complex factory methods for object variants
-- **MUST** keep routes, Dash callbacks, layout builders, and backend service methods small and flat (**≤ 70 physical lines**, target **15–35 lines**, **≤ 50 statements**, **McCabe CC < 10**, **nesting depth ≤ 3**, **loop depth ≤ 2**); decompose large UI layouts into named component builders and extract request validation, DB queries, and auth logic into focused pure helpers and service methods (enforced by `ruff check` + `scripts/check_function_complexity.py`)
+- **MUST** keep modules cohesive in the **100–500 line** sweet spot (**≤ 1,000-line** Pylint `C0302` warning ceiling; cohesion beats line count), keep functions at **0–3 parameters** (**≤ 5** ceiling, `PLR0913` — group related settings into frozen `@dataclass`/`NamedTuple` configs or enforce keyword-only `*`), and keep routes, Dash callbacks, layout builders, and backend service methods small and flat (target **15–35 lines**, **≤ 50 statements**, **McCabe CC < 10**, **cognitive complexity ≤ 15**); decompose large UI layouts into named component builders and extract request validation, DB queries, and auth logic into focused pure helpers and service methods (enforced by `ruff check`, `complexipy`, and Pylint `C0302`)
 
 ## Required Steps for Python apps
 

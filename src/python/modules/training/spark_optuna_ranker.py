@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import Iterator
 from typing import Any, cast
@@ -12,7 +13,6 @@ import numpy as np
 import optuna
 import pandas as pd
 from loguru import logger
-from pydantic import ConfigDict
 from pydantic.dataclasses import dataclass
 from pyspark.sql import SparkSession
 from pyspark.sql.types import DoubleType, IntegerType, StringType, StructField, StructType
@@ -31,30 +31,6 @@ _TRIAL_OUTPUT_SCHEMA = StructType(
         StructField("best_iteration", IntegerType(), nullable=False),
     ]
 )
-
-
-@dataclass(frozen=True)
-class RankerHpoResult:
-    """Immutable summary of a Spark-distributed Optuna LGBMRanker HPO study."""
-
-    best_params: dict[str, Any]
-    best_val_ndcg_at_10: float
-    best_iteration: int
-    total_trials: int
-
-
-@dataclass(frozen=True, config=ConfigDict(arbitrary_types_allowed=True))
-class _TrialDatasetBundle:
-    """Serializable train/validation arrays bundled for local or Spark worker trial evaluation."""
-
-    x_train: pd.DataFrame
-    y_train: np.ndarray
-    group_train: list[int]
-    x_val: pd.DataFrame
-    y_val: np.ndarray
-    group_val: list[int]
-    seed: int
-
 
 # Hyperparameter search space boundaries and evaluation defaults with rationale
 DEFAULT_RANKER_EVAL_AT_K: int = 10  # Position cutoff K for NDCG@K ranking evaluation
@@ -77,6 +53,53 @@ DEFAULT_N_ESTIMATORS_MIN: int = 40  # Minimum boosting rounds
 DEFAULT_N_ESTIMATORS_MAX: int = 200  # Maximum boosting rounds
 
 
+@dataclass(frozen=True)
+class RankerHpoResult:
+    """Immutable summary of a Spark-distributed Optuna LGBMRanker HPO study."""
+
+    best_params: dict[str, Any]
+    best_val_ndcg_at_10: float
+    best_iteration: int
+    total_trials: int
+
+
+@dataclasses.dataclass(frozen=True)
+class SparkOptunaHpoConfig:
+    """Trial budget, Spark wave parallelism, seed, and early-stopping parameters for Optuna HPO."""
+
+    n_trials: int = 20
+    spark_parallelism: int = 4
+    seed: int = 42
+    eval_at_k: int = DEFAULT_RANKER_EVAL_AT_K
+    stopping_rounds: int = DEFAULT_EARLY_STOPPING_ROUNDS
+    fallback_estimators: int = DEFAULT_FALLBACK_ESTIMATORS
+
+
+_DEFAULT_HPO_CONFIG = SparkOptunaHpoConfig()
+
+
+@dataclasses.dataclass(frozen=True)
+class _TrialDatasetBundle:
+    """Serializable train/validation arrays bundled for local or Spark worker trial evaluation."""
+
+    x_train: pd.DataFrame
+    y_train: np.ndarray
+    group_train: list[int]
+    x_val: pd.DataFrame
+    y_val: np.ndarray
+    group_val: list[int]
+    seed: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _HpoWaveExecutionSpec:
+    """Resolved total trials, parallel wave size, and Spark execution flag for HPO loop."""
+
+    total_trials: int
+    wave_size: int
+    use_spark: bool
+
+
 def _suggest_ranker_params(trial: optuna.Trial) -> dict[str, Any]:
     """Sample a LightGBM LambdaRank hyperparameter configuration from Optuna TPE."""
     return {
@@ -96,37 +119,30 @@ def _suggest_ranker_params(trial: optuna.Trial) -> dict[str, Any]:
 
 def _evaluate_single_ranker_trial(
     params: dict[str, Any],
-    x_train: pd.DataFrame,
-    y_train: np.ndarray,
-    group_train: list[int],
-    x_val: pd.DataFrame,
-    y_val: np.ndarray,
-    group_val: list[int],
-    seed: int = 42,
-    eval_at_k: int = DEFAULT_RANKER_EVAL_AT_K,
-    stopping_rounds: int = DEFAULT_EARLY_STOPPING_ROUNDS,
-    fallback_estimators: int = DEFAULT_FALLBACK_ESTIMATORS,
+    bundle: _TrialDatasetBundle,
+    trial_seed: int,
+    hpo_config: SparkOptunaHpoConfig = _DEFAULT_HPO_CONFIG,
 ) -> tuple[float, int]:
     """Train one LGBMRanker candidate with early stopping and return (val_ndcg_at_k, best_iteration)."""
     model = lgb.LGBMRanker(
         objective="lambdarank",
-        eval_at=[eval_at_k],
-        random_state=seed,
+        eval_at=[hpo_config.eval_at_k],
+        random_state=trial_seed,
         n_jobs=1,
         verbosity=-1,
         **params,
     )
     model.fit(
-        x_train,
-        y_train,
-        group=group_train,
-        eval_set=[(x_val, y_val)],
-        eval_group=[group_val],
-        callbacks=[lgb.early_stopping(stopping_rounds=stopping_rounds, verbose=False)],
+        bundle.x_train,
+        bundle.y_train,
+        group=bundle.group_train,
+        eval_set=[(bundle.x_val, bundle.y_val)],
+        eval_group=[bundle.group_val],
+        callbacks=[lgb.early_stopping(stopping_rounds=hpo_config.stopping_rounds, verbose=False)],
     )
-    val_preds = np.asarray(model.predict(x_val), dtype=float)
-    val_ndcg = compute_ndcg_at_k(y_val, val_preds, group_val, k=eval_at_k)
-    best_iter = int(getattr(model, "best_iteration_", 0) or params.get("n_estimators", fallback_estimators))
+    val_preds = np.asarray(model.predict(bundle.x_val), dtype=float)
+    val_ndcg = compute_ndcg_at_k(bundle.y_val, val_preds, bundle.group_val, k=hpo_config.eval_at_k)
+    best_iter = int(getattr(model, "best_iteration_", 0) or params.get("n_estimators", hpo_config.fallback_estimators))
     return val_ndcg, max(1, best_iter)
 
 
@@ -134,12 +150,10 @@ def _evaluate_trial_wave_spark(
     spark: SparkSession,
     trial_specs: list[dict[str, Any]],
     bundle: _TrialDatasetBundle,
+    hpo_config: SparkOptunaHpoConfig = _DEFAULT_HPO_CONFIG,
 ) -> dict[int, tuple[float, int]]:
     """Evaluate a parallel wave of Optuna trial specs across Spark workers using `mapInPandas`."""
     specs_df = spark.createDataFrame(trial_specs).repartition(len(trial_specs))
-    x_train_pd, y_train_np, group_train = bundle.x_train, bundle.y_train, bundle.group_train
-    x_val_pd, y_val_np, group_val = bundle.x_val, bundle.y_val, bundle.group_val
-    base_seed = bundle.seed
 
     def _worker_eval(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
         """Evaluate assigned Optuna trial parameter batches on a Spark executor worker."""
@@ -149,13 +163,9 @@ def _evaluate_trial_wave_spark(
                 trial_num = int(str(row.trial_number))
                 ndcg, best_it = _evaluate_single_ranker_trial(
                     params=json.loads(str(row.params_json)),
-                    x_train=x_train_pd,
-                    y_train=y_train_np,
-                    group_train=group_train,
-                    x_val=x_val_pd,
-                    y_val=y_val_np,
-                    group_val=group_val,
-                    seed=base_seed + trial_num,
+                    bundle=bundle,
+                    trial_seed=bundle.seed + trial_num,
+                    hpo_config=hpo_config,
                 )
                 rows.append(
                     {
@@ -177,18 +187,15 @@ def _evaluate_trial_wave_spark(
 def _evaluate_trial_wave_local(
     trial_specs: list[dict[str, Any]],
     bundle: _TrialDatasetBundle,
+    hpo_config: SparkOptunaHpoConfig = _DEFAULT_HPO_CONFIG,
 ) -> dict[int, tuple[float, int]]:
     """Evaluate a wave of Optuna trial specs sequentially in the local driver process."""
     return {
         int(spec["trial_number"]): _evaluate_single_ranker_trial(
             params=json.loads(str(spec["params_json"])),
-            x_train=bundle.x_train,
-            y_train=bundle.y_train,
-            group_train=bundle.group_train,
-            x_val=bundle.x_val,
-            y_val=bundle.y_val,
-            group_val=bundle.group_val,
-            seed=bundle.seed + int(spec["trial_number"]),
+            bundle=bundle,
+            trial_seed=bundle.seed + int(spec["trial_number"]),
+            hpo_config=hpo_config,
         )
         for spec in trial_specs
     }
@@ -236,26 +243,24 @@ def _execute_hpo_waves(
     study: optuna.Study,
     spark: SparkSession | None,
     bundle: _TrialDatasetBundle,
-    *,
-    total_trials: int,
-    wave_size: int,
-    use_spark: bool,
+    wave_spec: _HpoWaveExecutionSpec,
+    hpo_config: SparkOptunaHpoConfig = _DEFAULT_HPO_CONFIG,
 ) -> dict[int, int]:
     """Run Ask-and-Tell HPO waves via Spark mapInPandas or local sequential evaluation."""
-    remaining = total_trials
+    remaining = wave_spec.total_trials
     best_iteration_by_trial: dict[int, int] = {}
-    with ProgressTracker(desc="Running Optuna LGBMRanker HPO", total=total_trials, unit="trial") as progress:
+    with ProgressTracker(desc="Running Optuna LGBMRanker HPO", total=wave_spec.total_trials, unit="trial") as progress:
         while remaining > 0:
-            current_wave = min(wave_size, remaining)
+            current_wave = min(wave_spec.wave_size, remaining)
             asked_trials = [study.ask() for _ in range(current_wave)]
             trial_specs = [
                 {"trial_number": int(t.number), "params_json": json.dumps(_suggest_ranker_params(t))}
                 for t in asked_trials
             ]
             wave_results = (
-                _evaluate_trial_wave_spark(spark, trial_specs, bundle)
-                if use_spark and spark is not None
-                else _evaluate_trial_wave_local(trial_specs, bundle)
+                _evaluate_trial_wave_spark(spark, trial_specs, bundle, hpo_config)
+                if wave_spec.use_spark and spark is not None
+                else _evaluate_trial_wave_local(trial_specs, bundle, hpo_config)
             )
             _record_wave_trials(study, asked_trials, trial_specs, wave_results, best_iteration_by_trial)
             remaining -= current_wave
@@ -268,42 +273,42 @@ def run_spark_optuna_lgbm_ranker_hpo(
     spark: SparkSession | None,
     train_fold: RankingFoldDataset,
     val_fold: RankingFoldDataset,
-    n_trials: int = 20,
-    spark_parallelism: int = 4,
-    seed: int = 42,
+    hpo_config: SparkOptunaHpoConfig | None = None,
 ) -> RankerHpoResult:
     """Execute Ask-and-Tell Optuna trials (via Spark mapInPandas when parallelism > 1) optimizing val NDCG@10."""
     if train_fold.features_df.empty or val_fold.features_df.empty:
         raise ValueError("Train and Validation RankingFoldDataset instances must be non-empty for HPO.")
 
+    cfg = hpo_config or _DEFAULT_HPO_CONFIG
     mlflow.lightgbm.autolog(log_models=False, silent=True)
     study = optuna.create_study(
         direction="maximize",
-        sampler=optuna.samplers.TPESampler(seed=seed),
+        sampler=optuna.samplers.TPESampler(seed=cfg.seed),
         study_name="lgbm_product_similarity_ranker_hpo",
     )
-    bundle = _build_trial_dataset_bundle(train_fold, val_fold, seed)
-    use_spark = spark is not None and spark_parallelism > 1
-    wave_size = max(1, spark_parallelism) if use_spark else 1
-    total_trials = max(1, n_trials)
+    bundle = _build_trial_dataset_bundle(train_fold, val_fold, cfg.seed)
+    use_spark = spark is not None and cfg.spark_parallelism > 1
+    wave_spec = _HpoWaveExecutionSpec(
+        total_trials=max(1, cfg.n_trials),
+        wave_size=max(1, cfg.spark_parallelism) if use_spark else 1,
+        use_spark=use_spark,
+    )
 
     logger.info(
         "Starting Optuna LGBMRanker HPO: total_trials={}, mode='{}', wave_size={}, train_rows={}, val_rows={}.",
-        total_trials,
-        "spark_mapInPandas" if use_spark else "local_sequential",
-        wave_size,
+        wave_spec.total_trials,
+        "spark_mapInPandas" if wave_spec.use_spark else "local_sequential",
+        wave_spec.wave_size,
         len(bundle.x_train),
         len(bundle.x_val),
     )
-    best_iteration_by_trial = _execute_hpo_waves(
-        study, spark, bundle, total_trials=total_trials, wave_size=wave_size, use_spark=use_spark
-    )
+    best_iteration_by_trial = _execute_hpo_waves(study, spark, bundle, wave_spec, cfg)
 
     best_trial = study.best_trial
     best_params = dict(best_trial.params)
     best_val_ndcg = float(best_trial.value) if best_trial.value is not None else 0.0
     best_iter = best_iteration_by_trial.get(
-        int(best_trial.number), int(best_params.get("n_estimators", DEFAULT_FALLBACK_ESTIMATORS))
+        int(best_trial.number), int(best_params.get("n_estimators", cfg.fallback_estimators))
     )
     logger.info(
         "Optuna HPO finished {} trials: best_trial=#{} val_ndcg@10={:.4f}, best_iteration={}.",

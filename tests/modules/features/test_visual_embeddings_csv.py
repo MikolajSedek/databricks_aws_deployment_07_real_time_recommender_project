@@ -81,20 +81,28 @@ def test_load_embeddings_from_csv_raises_on_missing_file_or_dim_mismatch(tmp_pat
 
 
 @pytest.mark.parametrize(
-    ("mutate_second_image", "expected_matched_ids", "expected_unmatched_ids"),
+    ("mutate_second_image", "max_workers", "expected_matched_ids", "expected_unmatched_ids"),
     [
-        (False, ["PRD-001", "PRD-002"], ["PRD-003"]),
-        (True, ["PRD-001"], ["PRD-002", "PRD-003"]),
+        (False, 1, ["PRD-001", "PRD-002"], ["PRD-003"]),
+        (False, 4, ["PRD-001", "PRD-002"], ["PRD-003"]),
+        (True, 1, ["PRD-001"], ["PRD-002", "PRD-003"]),
+        (True, 4, ["PRD-001"], ["PRD-002", "PRD-003"]),
     ],
-    ids=["all_hashes_match_plus_missing_sku", "stale_hash_invalidates_csv_row"],
+    ids=[
+        "all_hashes_match_sequential",
+        "all_hashes_match_multithreaded",
+        "stale_hash_sequential",
+        "stale_hash_multithreaded",
+    ],
 )
 def test_partition_precomputed_csv_records_verifies_disk_sha256(
     sample_csv_records_and_images: tuple[list[VisualEmbeddingRecord], Path, Path],
     mutate_second_image: bool,
+    max_workers: int,
     expected_matched_ids: list[str],
     expected_unmatched_ids: list[str],
 ) -> None:
-    """Verify partition_precomputed_csv_records validates on-disk SHA-256 and routes changed/new SKUs to encoder."""
+    """Verify partition_precomputed_csv_records validates SHA-256 and preserves order sequentially and concurrently."""
     records, images_dir, _ = sample_csv_records_and_images
     if mutate_second_image:
         Image.new("RGB", (32, 32), color=(10, 220, 10)).save(images_dir / "PRD-002.webp", format="WEBP")
@@ -108,6 +116,27 @@ def test_partition_precomputed_csv_records_verifies_disk_sha256(
         product_rows=product_rows,
         csv_records=records,
         volume_root_override=images_dir,
+        max_workers=max_workers,
     )
     assert [r.product_id for r in matched] == expected_matched_ids
     assert [str(r["product_id"]) for r in unmatched] == expected_unmatched_ids
+
+
+def test_partition_precomputed_csv_records_handles_empty_and_skip_hash_check(
+    sample_csv_records_and_images: tuple[list[VisualEmbeddingRecord], Path, Path],
+) -> None:
+    """Verify empty inputs short-circuit and verify_disk_sha256=False bypasses disk hashing."""
+    records, _, _ = sample_csv_records_and_images
+    assert partition_precomputed_csv_records([], records) == ([], [])
+
+    product_rows = [
+        {"product_id": "PRD-001", "image_volume_path": "/Volumes/nonexistent/PRD-001.webp"},
+        {"product_id": "PRD-999", "image_volume_path": "/Volumes/nonexistent/PRD-999.webp"},
+    ]
+    matched, unmatched = partition_precomputed_csv_records(
+        product_rows=product_rows,
+        csv_records=records,
+        verify_disk_sha256=False,
+    )
+    assert [r.product_id for r in matched] == ["PRD-001"]
+    assert [str(r["product_id"]) for r in unmatched] == ["PRD-999"]

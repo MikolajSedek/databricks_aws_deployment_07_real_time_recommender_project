@@ -72,9 +72,8 @@ def _resolve_optional_endpoint_resource_name(
     endpoint_id: str | None = None,
 ) -> str:
     """Resolve an optional Lakebase endpoint resource path without triggering remote API discovery."""
-    explicit_or_env = (
-        _resolve_env_value(endpoint_resource_name, "LAKEBASE_ENDPOINT_PATH")
-        or _resolve_env_value(None, "LAKEBASE_ENDPOINT_REF")
+    explicit_or_env = _resolve_env_value(endpoint_resource_name, "LAKEBASE_ENDPOINT_PATH") or _resolve_env_value(
+        None, "LAKEBASE_ENDPOINT_REF"
     )
     if explicit_or_env:
         return _format_endpoint_resource_name(explicit_or_env)
@@ -130,9 +129,7 @@ def resolve_lakebase_db_user(db_user: str | None = None) -> str:
         logger.debug("Resolved Lakebase Postgres identity via WorkspaceClient: '{}'", sdk_user)
         return sdk_user
 
-    raise ValueError(
-        "Lakebase Postgres database identity is required via db_user, PGUSER, or DATABRICKS_CLIENT_ID."
-    )
+    raise ValueError("Lakebase Postgres database identity is required via db_user, PGUSER, or DATABRICKS_CLIENT_ID.")
 
 
 def _list_lakebase_endpoints(project_id: str, branch_id: str) -> list[Any]:

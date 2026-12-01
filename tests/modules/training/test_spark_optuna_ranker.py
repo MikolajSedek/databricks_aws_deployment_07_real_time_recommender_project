@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from src.python.modules.training.ranker_datasets import RankingFoldDataset
-from src.python.modules.training.spark_optuna_ranker import run_spark_optuna_lgbm_ranker_hpo
+from src.python.modules.training.spark_optuna_ranker import SparkOptunaHpoConfig, run_spark_optuna_lgbm_ranker_hpo
 from src.python.modules.utils.config import RANKER_FEATURE_COLUMNS
 
 
@@ -46,9 +46,7 @@ def test_run_spark_optuna_lgbm_ranker_hpo_optimizes_ndcg(
         spark=None,
         train_fold=train_fold,
         val_fold=val_fold,
-        n_trials=3,
-        spark_parallelism=1,
-        seed=42,
+        hpo_config=SparkOptunaHpoConfig(n_trials=3, spark_parallelism=1, seed=42),
     )
     assert result.total_trials == 3
     assert 0.0 <= result.best_val_ndcg_at_10 <= 1.0

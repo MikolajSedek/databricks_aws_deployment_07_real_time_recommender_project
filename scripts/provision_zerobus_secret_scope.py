@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from typing import Any
 
@@ -13,6 +14,18 @@ from databricks.sdk.service.workspace import AclPermission
 DEFAULT_CLIENT_ID_KEY: str = "client_id"
 DEFAULT_CLIENT_SECRET_KEY: str = "client_secret"
 DEFAULT_SECRET_LIFETIME_SECONDS: int = 30 * 24 * 3600
+
+
+@dataclasses.dataclass(frozen=True)
+class ZerobusSecretScopeConfig:
+    """Target secret scope, Service Principal UUID, and OAuth minting options for Zerobus Ingest."""
+
+    scope_name: str
+    service_principal_id: str
+    mint_new_secret: bool = False
+    lifetime_seconds: int = DEFAULT_SECRET_LIFETIME_SECONDS
+    client_id_key: str = DEFAULT_CLIENT_ID_KEY
+    client_secret_key: str = DEFAULT_CLIENT_SECRET_KEY
 
 
 def _ensure_secret_scope(client: WorkspaceClient, scope_name: str) -> None:
@@ -32,15 +45,9 @@ def _find_service_principal_numeric_id(client: WorkspaceClient, application_id: 
     raise click.ClickException(f"Service Principal with application_id='{application_id}' not found in workspace.")
 
 
-def _resolve_oauth_secret(
-    client: WorkspaceClient,
-    *,
-    service_principal_id: str,
-    mint_new_secret: bool,
-    lifetime_seconds: int,
-) -> str:
+def _resolve_oauth_secret(client: WorkspaceClient, config: ZerobusSecretScopeConfig) -> str:
     """Resolve SP OAuth client secret strictly from env var or in-memory Databricks SDK minting."""
-    if not mint_new_secret:
+    if not config.mint_new_secret:
         raw_secret = os.environ.get("ZEROBUS_CLIENT_SECRET") or os.environ.get("DATABRICKS_CLIENT_SECRET") or ""
         env_secret = raw_secret.strip()
         if not env_secret:
@@ -50,15 +57,15 @@ def _resolve_oauth_secret(
             )
         return env_secret
 
-    sp_numeric_id = _find_service_principal_numeric_id(client, service_principal_id)
+    sp_numeric_id = _find_service_principal_numeric_id(client, config.service_principal_id)
     created: Any = client.service_principal_secrets_proxy.create(
         service_principal_id=sp_numeric_id,
-        lifetime=f"{max(3600, lifetime_seconds)}s",
+        lifetime=f"{max(3600, config.lifetime_seconds)}s",
     )
     if not getattr(created, "secret", None):
         raise click.ClickException("Databricks SDK returned an empty OAuth secret response.")
     click.echo(
-        f"Minted fresh OAuth M2M secret in-memory for SP '{service_principal_id}' "
+        f"Minted fresh OAuth M2M secret in-memory for SP '{config.service_principal_id}' "
         f"(secret_id={getattr(created, 'id', '<unknown>')}, expire_time={getattr(created, 'expire_time', '<unset>')})."
     )
     return str(created.secret)
@@ -66,28 +73,29 @@ def _resolve_oauth_secret(
 
 def provision_zerobus_secret_scope(
     client: WorkspaceClient,
-    *,
-    scope_name: str,
-    service_principal_id: str,
-    mint_new_secret: bool = False,
-    lifetime_seconds: int = DEFAULT_SECRET_LIFETIME_SECONDS,
-    client_id_key: str = DEFAULT_CLIENT_ID_KEY,
-    client_secret_key: str = DEFAULT_CLIENT_SECRET_KEY,
+    config: ZerobusSecretScopeConfig,
 ) -> None:
     """Idempotently provision secret scope, store SP OAuth credentials, and grant READ ACL (zero secret echo)."""
-    _ensure_secret_scope(client, scope_name)
-    oauth_secret = _resolve_oauth_secret(
-        client,
-        service_principal_id=service_principal_id,
-        mint_new_secret=mint_new_secret,
-        lifetime_seconds=lifetime_seconds,
+    _ensure_secret_scope(client, config.scope_name)
+    oauth_secret = _resolve_oauth_secret(client, config)
+    client.secrets.put_secret(
+        scope=config.scope_name,
+        key=config.client_id_key,
+        string_value=config.service_principal_id,
     )
-    client.secrets.put_secret(scope=scope_name, key=client_id_key, string_value=service_principal_id)
-    client.secrets.put_secret(scope=scope_name, key=client_secret_key, string_value=oauth_secret)
-    client.secrets.put_acl(scope=scope_name, principal=service_principal_id, permission=AclPermission.READ)
+    client.secrets.put_secret(
+        scope=config.scope_name,
+        key=config.client_secret_key,
+        string_value=oauth_secret,
+    )
+    client.secrets.put_acl(
+        scope=config.scope_name,
+        principal=config.service_principal_id,
+        permission=AclPermission.READ,
+    )
     click.echo(
-        f"Stored '{client_id_key}' and '{client_secret_key}' in scope '{scope_name}' "
-        f"and granted READ ACL to Service Principal '{service_principal_id}'."
+        f"Stored '{config.client_id_key}' and '{config.client_secret_key}' in scope '{config.scope_name}' "
+        f"and granted READ ACL to Service Principal '{config.service_principal_id}'."
     )
 
 
@@ -124,10 +132,12 @@ def main(
     client = WorkspaceClient(profile=profile) if profile else WorkspaceClient()
     provision_zerobus_secret_scope(
         client,
-        scope_name=scope,
-        service_principal_id=service_principal_id,
-        mint_new_secret=mint_new_secret,
-        lifetime_seconds=lifetime_seconds,
+        ZerobusSecretScopeConfig(
+            scope_name=scope,
+            service_principal_id=service_principal_id,
+            mint_new_secret=mint_new_secret,
+            lifetime_seconds=lifetime_seconds,
+        ),
     )
 
 

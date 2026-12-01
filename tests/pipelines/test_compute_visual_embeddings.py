@@ -80,25 +80,29 @@ def test_run_compute_visual_embeddings_scenarios(
         _, existing_df, _ = compute_visual_embeddings.run_compute_visual_embeddings(
             spark=spark,
             config=config,
-            encoder=encoder,
-            products_df=mixed_df,
-            existing_embeddings_df=None,
-            volume_root_override=img_dir,
-            top_k=2,
-            persist_tables=False,
-            reference_time=ref_time,
+            options=compute_visual_embeddings.VisualEmbeddingsRunOptions(
+                encoder=encoder,
+                products_df=mixed_df,
+                existing_embeddings_df=None,
+                volume_root_override=img_dir,
+                top_k=2,
+                persist_tables=False,
+                reference_time=ref_time,
+            ),
         )
 
     summary, emb_df, sim_df = compute_visual_embeddings.run_compute_visual_embeddings(
         spark=spark,
         config=config,
-        encoder=encoder,
-        products_df=products_df,
-        existing_embeddings_df=existing_df,
-        volume_root_override=img_dir,
-        top_k=2,
-        persist_tables=False,
-        reference_time=ref_time,
+        options=compute_visual_embeddings.VisualEmbeddingsRunOptions(
+            encoder=encoder,
+            products_df=products_df,
+            existing_embeddings_df=existing_df,
+            volume_root_override=img_dir,
+            top_k=2,
+            persist_tables=False,
+            reference_time=ref_time,
+        ),
     )
 
     assert summary.embedded_new_or_changed == expected_new
@@ -152,14 +156,16 @@ def test_run_compute_visual_embeddings_loads_precomputed_csv_without_invoking_en
     summary, emb_df, sim_df = compute_visual_embeddings.run_compute_visual_embeddings(
         spark=spark,
         config=config,
-        encoder=encoder,
-        products_df=mixed_df,
-        existing_embeddings_df=None,
-        volume_root_override=img_dir,
-        precomputed_csv_path=csv_path,
-        top_k=2,
-        persist_tables=False,
-        reference_time=ref_time,
+        options=compute_visual_embeddings.VisualEmbeddingsRunOptions(
+            encoder=encoder,
+            products_df=mixed_df,
+            existing_embeddings_df=None,
+            volume_root_override=img_dir,
+            precomputed_csv_path=csv_path,
+            top_k=2,
+            persist_tables=False,
+            reference_time=ref_time,
+        ),
     )
 
     encode_spy.assert_not_called()
@@ -194,13 +200,15 @@ def test_run_compute_visual_embeddings_persists_similarity_before_embeddings_wit
     compute_visual_embeddings.run_compute_visual_embeddings(
         spark=spark,
         config=config,
-        encoder=encoder,
-        products_df=mixed_df,
-        existing_embeddings_df=None,
-        volume_root_override=img_dir,
-        top_k=2,
-        persist_tables=True,
-        reference_time=ref_time,
+        options=compute_visual_embeddings.VisualEmbeddingsRunOptions(
+            encoder=encoder,
+            products_df=mixed_df,
+            existing_embeddings_df=None,
+            volume_root_override=img_dir,
+            top_k=2,
+            persist_tables=True,
+            reference_time=ref_time,
+        ),
     )
 
     assert write_order == [config.visual_similarity_fqn, config.image_embeddings_fqn]
@@ -262,5 +270,5 @@ def test_compute_visual_embeddings_cli_forwards_model_revision_and_precomputed_c
     run_spy.assert_called_once()
     passed_config = run_spy.call_args.kwargs["config"]
     assert passed_config.visual_embedding_model_revision == VISUAL_EMBEDDING_DEFAULT_REVISION
-    assert run_spy.call_args.kwargs["precomputed_csv_path"] == csv_file
+    assert run_spy.call_args.kwargs["options"].precomputed_csv_path == csv_file
     assert "csv_loaded=360" in result.output

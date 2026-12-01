@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 from src.python.modules.evaluation.model_governance import (
+    RankerPromotionGate,
     compute_map_at_k,
     compute_ndcg_at_k,
     evaluate_and_promote_ranker,
@@ -29,7 +31,7 @@ from src.python.modules.training.ranker_datasets import (
     concat_ranking_folds,
     detect_single_feature_ranking_leakage,
 )
-from src.python.modules.training.spark_optuna_ranker import run_spark_optuna_lgbm_ranker_hpo
+from src.python.modules.training.spark_optuna_ranker import SparkOptunaHpoConfig, run_spark_optuna_lgbm_ranker_hpo
 from src.python.modules.utils.config import RANKER_FEATURE_COLUMNS, RecommenderProjectConfig
 
 
@@ -76,6 +78,25 @@ class RankerTrainingOutcome:
     test_map_at_10: float
     promoted_alias: str
     governance_reason: str
+
+
+@dataclasses.dataclass(frozen=True)
+class RankerExperimentFolds:
+    """Disjoint Train, Validation, and Holdout Test ranking folds for one experiment."""
+
+    train_fold: RankingFoldDataset
+    val_fold: RankingFoldDataset
+    test_fold: RankingFoldDataset
+
+
+@dataclass(frozen=True)
+class RankerExperimentOptions:
+    """HPO budget, leakage guard toggle, and optional visual pair count for an LGBMRanker experiment."""
+
+    n_trials: int = 20
+    spark_parallelism: int = 4
+    run_leakage_guard: bool = True
+    visual_pairs_available: int | None = None
 
 
 def _run_leakage_guard_step(train_fold: RankingFoldDataset, val_fold: RankingFoldDataset) -> None:
@@ -172,19 +193,18 @@ def _log_experiment_run_metadata(config: RecommenderProjectConfig, visual_pairs_
 
 def _run_and_log_hpo_step(
     spark: SparkSession | None,
-    train_fold: RankingFoldDataset,
-    val_fold: RankingFoldDataset,
-    *,
-    n_trials: int,
-    spark_parallelism: int,
+    folds: RankerExperimentFolds,
+    options: RankerExperimentOptions,
 ) -> Any:
     """Execute Spark/local Optuna HPO and log best hyperparameters and validation metrics."""
     hpo_result = run_spark_optuna_lgbm_ranker_hpo(
         spark=spark,
-        train_fold=train_fold,
-        val_fold=val_fold,
-        n_trials=n_trials,
-        spark_parallelism=spark_parallelism,
+        train_fold=folds.train_fold,
+        val_fold=folds.val_fold,
+        hpo_config=SparkOptunaHpoConfig(
+            n_trials=options.n_trials,
+            spark_parallelism=options.spark_parallelism,
+        ),
     )
     mlflow.log_params({f"best_{k}": v for k, v in hpo_result.best_params.items()})
     mlflow.log_metric("hpo_best_val_ndcg_at_10", hpo_result.best_val_ndcg_at_10)
@@ -208,8 +228,10 @@ def _govern_and_tag_ranker(
         model_name_fqn=config.ranker_model_fqn,
         candidate_version=registered_version,
         test_fold=test_fold,
-        min_ndcg_threshold=config.min_holdout_ndcg_at_10,
-        min_ndcg_delta=config.min_ndcg_delta,
+        gate=RankerPromotionGate(
+            min_ndcg_threshold=config.min_holdout_ndcg_at_10,
+            min_ndcg_delta=config.min_ndcg_delta,
+        ),
     )
     mlflow.set_tag("promoted_alias", decision.promoted_alias)
     mlflow.set_tag("governance_reason", decision.reason)
@@ -227,23 +249,19 @@ def _govern_and_tag_ranker(
 def run_lgbm_similarity_ranker_experiment(
     spark: SparkSession | None,
     config: RecommenderProjectConfig,
-    train_fold: RankingFoldDataset,
-    val_fold: RankingFoldDataset,
-    test_fold: RankingFoldDataset,
-    n_trials: int = 20,
-    spark_parallelism: int = 4,
-    run_leakage_guard: bool = True,
-    visual_pairs_available: int | None = None,
+    folds: RankerExperimentFolds,
+    options: RankerExperimentOptions | None = None,
 ) -> RankerTrainingOutcome:
     """Train, explain with TreeSHAP, log PyFunc model, register to UC, and govern @Champion LGBMRanker."""
+    opts = options or RankerExperimentOptions()
     logger.info(
         "Starting LGBMRanker experiment '{}' for model '{}' (train={} rows, val={} rows, test={} rows, trials={}).",
         config.ranker_experiment_path,
         config.ranker_model_fqn,
-        len(train_fold.features_df),
-        len(val_fold.features_df),
-        len(test_fold.features_df),
-        n_trials,
+        len(folds.train_fold.features_df),
+        len(folds.val_fold.features_df),
+        len(folds.test_fold.features_df),
+        opts.n_trials,
     )
     if is_databricks_tracking_uri():
         mlflow.set_registry_uri("databricks-uc")
@@ -257,23 +275,23 @@ def run_lgbm_similarity_ranker_experiment(
     )
 
     with mlflow.start_run(run_name="lgbm_product_similarity_ranker_parent") as parent_run:
-        _log_experiment_run_metadata(config, visual_pairs_available)
-        if run_leakage_guard:
-            _run_leakage_guard_step(train_fold, val_fold)
+        _log_experiment_run_metadata(config, opts.visual_pairs_available)
+        if opts.run_leakage_guard:
+            _run_leakage_guard_step(folds.train_fold, folds.val_fold)
 
-        hpo_result = _run_and_log_hpo_step(
-            spark, train_fold, val_fold, n_trials=n_trials, spark_parallelism=spark_parallelism
+        hpo_result = _run_and_log_hpo_step(spark, folds, opts)
+        final_ranker = _fit_final_ranker(
+            folds.train_fold, folds.val_fold, hpo_result.best_params, hpo_result.best_iteration
         )
-        final_ranker = _fit_final_ranker(train_fold, val_fold, hpo_result.best_params, hpo_result.best_iteration)
-        _evaluate_and_log_holdout_metrics(final_ranker, test_fold)
+        _evaluate_and_log_holdout_metrics(final_ranker, folds.test_fold)
         log_ranker_shap_explainability(
             model=final_ranker,
-            eval_features_df=test_fold.features_df,
+            eval_features_df=folds.test_fold.features_df,
             feature_cols=RANKER_FEATURE_COLUMNS,
-            max_samples=min(500, len(test_fold.features_df)),
+            max_samples=min(500, len(folds.test_fold.features_df)),
         )
-        registered_version = _log_and_register_ranker_model(final_ranker, test_fold, config.ranker_model_fqn)
-        decision = _govern_and_tag_ranker(config, registered_version, test_fold)
+        registered_version = _log_and_register_ranker_model(final_ranker, folds.test_fold, config.ranker_model_fqn)
+        decision = _govern_and_tag_ranker(config, registered_version, folds.test_fold)
         return RankerTrainingOutcome(
             run_id=str(parent_run.info.run_id),
             model_version=registered_version,

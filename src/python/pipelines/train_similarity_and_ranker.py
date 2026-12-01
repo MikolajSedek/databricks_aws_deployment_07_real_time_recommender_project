@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from datetime import UTC, datetime
@@ -12,6 +13,8 @@ from loguru import logger
 from pyspark.sql import DataFrame, SparkSession
 
 from src.python.modules.features.similarity_engineering import (
+    CandidateAuxiliaryTables,
+    ProductCandidateConfig,
     build_category_subcategory_bestsellers,
     build_product_to_product_candidates,
     build_subcategory_and_category_similarities,
@@ -19,15 +22,22 @@ from src.python.modules.features.similarity_engineering import (
     score_events_with_points_and_decay,
 )
 from src.python.modules.streaming.carousel_cascade import (
+    CarouselExclusionSets,
+    CarouselLookupTables,
+    CarouselSnapshotContext,
     build_fallback_lookups_from_rows,
     build_top_10_carousel,
 )
 from src.python.modules.streaming.lakebase_sink import (
     DEFAULT_LAKEBASE_DATABASE,
+    LakebaseConnectionSpec,
+    LakebaseSyncOptions,
     seed_lakebase_initial_state,
     sync_dimensions_to_lakebase,
 )
 from src.python.modules.training.lgbm_similarity_experiment import (
+    RankerExperimentFolds,
+    RankerExperimentOptions,
     RankerTrainingOutcome,
     run_lgbm_similarity_ranker_experiment,
     score_candidates_with_champion_ranker,
@@ -44,22 +54,63 @@ from src.python.modules.utils.progress import iter_with_progress
 from src.python.modules.utils.spark_utils import read_optional_table
 
 __all__ = [
+    "TrainRankerPipelineOptions",
     "build_fallback_lookups_from_rows",
+    "build_p2p_candidates_lookup",
     "build_warm_seed_snapshots",
-    "run_train_similarity_and_ranker",
     "main",
+    "run_train_similarity_and_ranker",
 ]
 
 _STAGE1_CANDIDATE_TOP_K: int = 50
 _PACKED_P2P_TOP_K: int = 30
 
 
+@dataclasses.dataclass(frozen=True)
+class TrainRankerPipelineOptions:
+    """Optuna HPO budget, reference timestamp, and optional Lakebase warm-seeding target."""
+
+    n_trials: int = 20
+    spark_parallelism: int = 4
+    reference_time: datetime | None = None
+    lakebase_host: str | None = None
+    lakebase_database: str = DEFAULT_LAKEBASE_DATABASE
+    lakebase_project_id: str | None = None
+    lakebase_branch_id: str = DEFAULT_LAKEBASE_BRANCH_ID
+    lakebase_endpoint_id: str = DEFAULT_LAKEBASE_ENDPOINT_ID
+
+
+@dataclasses.dataclass(frozen=True)
+class _TrainingInputBundle:
+    """Loaded Silver events, product catalog, and optional visual similarity DataFrames."""
+
+    silver_events_df: DataFrame
+    products_df: DataFrame
+    visual_sim_df: DataFrame | None
+    visual_pairs_available: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _MaterializedFeatureTables:
+    """Persisted batch similarity and bestseller Spark DataFrames used for Lakebase warm-seeding."""
+
+    bestsellers_df: DataFrame
+    subcat_sim_df: DataFrame
+    cat_sim_df: DataFrame
+    p2p_packed_df: DataFrame
+
+
+def build_p2p_candidates_lookup(p2p_packed_rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Convert packed top-30 P2P candidate rows into an anchor-keyed lookup dictionary."""
+    return {
+        str(row["anchor_product_id"]): [dict(c) for c in list(row.get("top_30_candidates") or [])]
+        for row in p2p_packed_rows
+    }
+
+
 def _build_single_user_seed_snapshot(
     seed_row: dict[str, Any],
-    p2p_map: dict[str, list[dict[str, Any]]],
-    subcat_sim_lookup: dict[str, list[tuple[str, float]]],
-    cat_sim_lookup: dict[str, list[tuple[str, float]]],
-    bestsellers_lookup: dict[str, list[dict[str, Any]]],
+    lookups: CarouselLookupTables,
     fallback_ts_ms: int,
 ) -> dict[str, Any]:
     """Compute an initial carousel_version=1 Lakebase snapshot dictionary for one user seed row."""
@@ -67,20 +118,16 @@ def _build_single_user_seed_snapshot(
     recent_events: list[dict[str, Any]] = json.loads(recent_raw) if isinstance(recent_raw, str) else list(recent_raw)
     recent_events.sort(key=lambda e: int(e.get("event_timestamp_ms", 0)), reverse=True)
 
-    excluded_cart_wl = {str(p) for p in list(seed_row.get("active_cart_wishlist_product_ids") or [])}
-    excluded_90d = {str(p) for p in list(seed_row.get("purchased_90d_product_ids") or [])}
+    exclusions = CarouselExclusionSets(
+        excluded_30m=set(),
+        excluded_cart_wishlist={str(p) for p in list(seed_row.get("active_cart_wishlist_product_ids") or [])},
+        excluded_90d_purchased={str(p) for p in list(seed_row.get("purchased_90d_product_ids") or [])},
+    )
     carousel = build_top_10_carousel(
         recent_events=recent_events,
-        p2p_candidates=p2p_map,
-        subcat_sim_lookup=subcat_sim_lookup,
-        cat_sim_lookup=cat_sim_lookup,
-        bestsellers_lookup=bestsellers_lookup,
-        excluded_30m=set(),
-        excluded_cart_wishlist=excluded_cart_wl,
-        excluded_90d_purchased=excluded_90d,
-        previous_rank_map={},
-        previous_version=0,
-        carousel_size=CAROUSEL_SIZE,
+        lookups=lookups,
+        exclusions=exclusions,
+        snapshot=CarouselSnapshotContext(carousel_size=CAROUSEL_SIZE),
     )
     return {
         "user_id": str(seed_row["user_id"]),
@@ -95,48 +142,38 @@ def _build_single_user_seed_snapshot(
 
 def build_warm_seed_snapshots(
     user_seed_rows: list[dict[str, Any]],
-    p2p_packed_rows: list[dict[str, Any]],
-    subcat_sim_lookup: dict[str, list[tuple[str, float]]],
-    cat_sim_lookup: dict[str, list[tuple[str, float]]],
-    bestsellers_lookup: dict[str, list[dict[str, Any]]],
+    lookups: CarouselLookupTables,
     *,
     reference_time: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Compute initial carousel_version=1 snapshots for all 2,000 users from 30d/90d history."""
     fallback_ts_ms = int((reference_time or datetime.now(UTC)).timestamp() * 1000)
-    p2p_map: dict[str, list[dict[str, Any]]] = {
-        str(row["anchor_product_id"]): [dict(c) for c in list(row.get("top_30_candidates") or [])]
-        for row in p2p_packed_rows
-    }
     return [
-        _build_single_user_seed_snapshot(
-            seed_row, p2p_map, subcat_sim_lookup, cat_sim_lookup, bestsellers_lookup, fallback_ts_ms
-        )
+        _build_single_user_seed_snapshot(seed_row, lookups, fallback_ts_ms)
         for seed_row in iter_with_progress(user_seed_rows, desc="Building user warm-seed carousels", unit="user")
     ]
 
 
 def _materialize_similarity_feature_tables(
     config: RecommenderProjectConfig,
-    *,
-    silver_events_df: DataFrame,
-    products_df: DataFrame,
-    visual_sim_df: DataFrame | None,
+    inputs: _TrainingInputBundle,
     model_uri: str,
     ref_utc: datetime,
-) -> tuple[DataFrame, DataFrame, DataFrame, DataFrame]:
+) -> _MaterializedFeatureTables:
     """Compute full-window similarities/bestsellers, score P2P candidates with Champion ranker, and persist tables."""
     logger.info("Scoring full historical interaction window and deriving similarity matrices...")
-    scored_full = score_events_with_points_and_decay(silver_events_df, reference_time=ref_utc)
-    bestsellers_df = build_category_subcategory_bestsellers(scored_full, products_df)
-    subcat_sim_df, cat_sim_df = build_subcategory_and_category_similarities(scored_full, products_df)
+    scored_full = score_events_with_points_and_decay(inputs.silver_events_df, reference_time=ref_utc)
+    bestsellers_df = build_category_subcategory_bestsellers(scored_full, inputs.products_df)
+    subcat_sim_df, cat_sim_df = build_subcategory_and_category_similarities(scored_full, inputs.products_df)
     stage1_candidates_df = build_product_to_product_candidates(
         scored_events_df=scored_full,
-        products_df=products_df,
-        bestsellers_df=bestsellers_df,
-        subcat_sim_df=subcat_sim_df,
-        visual_sim_df=visual_sim_df,
-        top_k_candidates=_STAGE1_CANDIDATE_TOP_K,
+        products_df=inputs.products_df,
+        aux_tables=CandidateAuxiliaryTables(
+            bestsellers_df=bestsellers_df,
+            subcat_sim_df=subcat_sim_df,
+            visual_sim_df=inputs.visual_sim_df,
+        ),
+        config=ProductCandidateConfig(top_k_candidates=_STAGE1_CANDIDATE_TOP_K),
     )
 
     logger.info("Ranking stage-1 candidate pairs with Champion ranker '{}'...", model_uri)
@@ -159,7 +196,12 @@ def _materialize_similarity_feature_tables(
     for df, table_name in tables_to_persist:
         df.write.format("delta").mode("overwrite").saveAsTable(config.table_fqn(config.feature_schema, table_name))
     logger.info("Feature tables persisted to '{}.*'", config.feature_schema)
-    return bestsellers_df, subcat_sim_df, cat_sim_df, p2p_packed_df
+    return _MaterializedFeatureTables(
+        bestsellers_df=bestsellers_df,
+        subcat_sim_df=subcat_sim_df,
+        cat_sim_df=cat_sim_df,
+        p2p_packed_df=p2p_packed_df,
+    )
 
 
 def _collect_dict_rows(df: DataFrame) -> list[dict[str, Any]]:
@@ -170,59 +212,46 @@ def _collect_dict_rows(df: DataFrame) -> list[dict[str, Any]]:
 def _warm_seed_lakebase_if_configured(
     spark: SparkSession,
     config: RecommenderProjectConfig,
-    *,
     products_df: DataFrame,
-    bestsellers_df: DataFrame,
-    subcat_sim_df: DataFrame,
-    cat_sim_df: DataFrame,
-    p2p_packed_df: DataFrame,
-    ref_utc: datetime,
-    lakebase_host: str | None,
-    lakebase_database: str,
-    lakebase_project_id: str | None = None,
-    lakebase_branch_id: str = DEFAULT_LAKEBASE_BRANCH_ID,
-    lakebase_endpoint_id: str = DEFAULT_LAKEBASE_ENDPOINT_ID,
+    tables: _MaterializedFeatureTables,
+    options: TrainRankerPipelineOptions,
 ) -> None:
     """Warm-seed Lakebase Postgres serving snapshots and sync online dimensions when a host is configured."""
-    resolved_pg_host = (lakebase_host or os.environ.get("PGHOST", "")).strip()
+    resolved_pg_host = (options.lakebase_host or os.environ.get("PGHOST", "")).strip()
     if not resolved_pg_host:
         logger.info("No Lakebase host provided; skipping Postgres initial state warm-seed.")
         return
 
     logger.info("Beginning Lakebase warm-seeding and dimension sync on host '{}'...", resolved_pg_host)
-    token_provider = LakebaseTokenProvider(
-        project_id=lakebase_project_id,
-        branch_id=lakebase_branch_id,
-        endpoint_id=lakebase_endpoint_id,
+    conn_spec = LakebaseConnectionSpec(
+        lakebase_host=resolved_pg_host,
+        database_name=options.lakebase_database,
+        token_provider=LakebaseTokenProvider(
+            project_id=options.lakebase_project_id,
+            branch_id=options.lakebase_branch_id,
+            endpoint_id=options.lakebase_endpoint_id,
+        ),
     )
     seed_rows = _collect_dict_rows(spark.table(config.table_fqn(config.silver_schema, config.initial_state_seed_view)))
     subcat_lookup, cat_lookup, bs_lookup = build_fallback_lookups_from_rows(
-        _collect_dict_rows(subcat_sim_df),
-        _collect_dict_rows(cat_sim_df),
-        _collect_dict_rows(bestsellers_df),
+        _collect_dict_rows(tables.subcat_sim_df),
+        _collect_dict_rows(tables.cat_sim_df),
+        _collect_dict_rows(tables.bestsellers_df),
     )
-    snapshots = build_warm_seed_snapshots(
-        seed_rows,
-        _collect_dict_rows(p2p_packed_df),
-        subcat_lookup,
-        cat_lookup,
-        bs_lookup,
-        reference_time=ref_utc,
+    lookups = CarouselLookupTables(
+        p2p_candidates=build_p2p_candidates_lookup(_collect_dict_rows(tables.p2p_packed_df)),
+        subcat_sim_lookup=subcat_lookup,
+        cat_sim_lookup=cat_lookup,
+        bestsellers_lookup=bs_lookup,
     )
+    snapshots = build_warm_seed_snapshots(seed_rows, lookups, reference_time=options.reference_time)
     logger.info("Warm-seeding {} user snapshots into Lakebase Postgres...", len(snapshots))
-    seed_lakebase_initial_state(
-        initial_snapshots=snapshots,
-        lakebase_host=resolved_pg_host,
-        database_name=lakebase_database,
-        token_provider=token_provider,
-    )
+    seed_lakebase_initial_state(initial_snapshots=snapshots, conn_spec=conn_spec)
     sync_dimensions_to_lakebase(
         dim_users_rows=_collect_dict_rows(spark.table(config.dim_users_fqn)),
         dim_products_rows=_collect_dict_rows(products_df),
-        lakebase_host=resolved_pg_host,
-        database_name=lakebase_database,
-        token_provider=token_provider,
-        ensure_schema=False,
+        conn_spec=conn_spec,
+        options=LakebaseSyncOptions(ensure_schema=False),
     )
     logger.info("Lakebase Postgres warm-seeding and online dimension sync completed.")
 
@@ -230,7 +259,7 @@ def _warm_seed_lakebase_if_configured(
 def _load_ranker_training_inputs(
     spark: SparkSession,
     config: RecommenderProjectConfig,
-) -> tuple[DataFrame, DataFrame, DataFrame | None, int]:
+) -> _TrainingInputBundle:
     """Load cleaned silver events, product dimensions, and optional visual similarity table."""
     silver_events_fqn = config.table_fqn(config.silver_schema, config.silver_events_table)
     silver_events_df = spark.table(silver_events_fqn)
@@ -243,28 +272,28 @@ def _load_ranker_training_inputs(
         config.dim_products_fqn,
         visual_pairs_available,
     )
-    return silver_events_df, products_df, visual_sim_df, visual_pairs_available
+    return _TrainingInputBundle(
+        silver_events_df=silver_events_df,
+        products_df=products_df,
+        visual_sim_df=visual_sim_df,
+        visual_pairs_available=visual_pairs_available,
+    )
 
 
 def _build_folds_and_run_ranker_experiment(
     spark: SparkSession,
     config: RecommenderProjectConfig,
-    *,
-    silver_events_df: DataFrame,
-    products_df: DataFrame,
-    visual_sim_df: DataFrame | None,
-    visual_pairs_available: int,
-    ref_utc: datetime,
-    n_trials: int,
-    spark_parallelism: int,
+    inputs: _TrainingInputBundle,
+    options: TrainRankerPipelineOptions,
 ) -> RankerTrainingOutcome:
     """Construct disjoint temporal ranking folds and run MLflow 3 Optuna LGBMRanker training."""
+    ref_utc = options.reference_time or datetime.now(UTC)
     logger.info("Building disjoint temporal ranking folds (train/val/test)...")
     train_fold, val_fold, test_fold = build_disjoint_ranking_folds(
-        silver_events_df=silver_events_df,
-        products_df=products_df,
+        silver_events_df=inputs.silver_events_df,
+        products_df=inputs.products_df,
         reference_time=ref_utc,
-        visual_sim_df=visual_sim_df,
+        visual_sim_df=inputs.visual_sim_df,
     )
     logger.info(
         "Folds created: train_pairs={}, val_pairs={}, test_pairs={}",
@@ -274,18 +303,18 @@ def _build_folds_and_run_ranker_experiment(
     )
     logger.info(
         "Running MLflow 3 LGBMRanker experiment with Optuna (n_trials={}, parallelism={})...",
-        n_trials,
-        spark_parallelism,
+        options.n_trials,
+        options.spark_parallelism,
     )
     outcome = run_lgbm_similarity_ranker_experiment(
         spark=spark,
         config=config,
-        train_fold=train_fold,
-        val_fold=val_fold,
-        test_fold=test_fold,
-        n_trials=n_trials,
-        spark_parallelism=spark_parallelism,
-        visual_pairs_available=visual_pairs_available,
+        folds=RankerExperimentFolds(train_fold=train_fold, val_fold=val_fold, test_fold=test_fold),
+        options=RankerExperimentOptions(
+            n_trials=options.n_trials,
+            spark_parallelism=options.spark_parallelism,
+            visual_pairs_available=inputs.visual_pairs_available,
+        ),
     )
     logger.info(
         "MLflow experiment complete: model_version={}, alias=@{}, test_ndcg@10={:.4f}, test_map@10={:.4f}",
@@ -300,57 +329,20 @@ def _build_folds_and_run_ranker_experiment(
 def run_train_similarity_and_ranker(
     spark: SparkSession,
     config: RecommenderProjectConfig,
-    *,
-    n_trials: int = 20,
-    spark_parallelism: int = 4,
-    reference_time: datetime | None = None,
-    lakebase_host: str | None = None,
-    lakebase_database: str = DEFAULT_LAKEBASE_DATABASE,
-    lakebase_project_id: str | None = None,
-    lakebase_branch_id: str = DEFAULT_LAKEBASE_BRANCH_ID,
-    lakebase_endpoint_id: str = DEFAULT_LAKEBASE_ENDPOINT_ID,
+    options: TrainRankerPipelineOptions | None = None,
 ) -> RankerTrainingOutcome:
     """Execute batch similarity engineering, MLflow 3 LGBMRanker HPO/governance, and optional Lakebase warm-seed."""
-    ref_utc = reference_time or datetime.now(UTC)
+    opts = options or TrainRankerPipelineOptions()
+    ref_utc = opts.reference_time or datetime.now(UTC)
+    resolved_opts = dataclasses.replace(opts, reference_time=ref_utc)
     logger.info("Starting similarity engineering and LGBMRanker workflow for catalog '{}'...", config.catalog)
 
-    silver_events_df, products_df, visual_sim_df, visual_pairs_available = _load_ranker_training_inputs(spark, config)
-    outcome = _build_folds_and_run_ranker_experiment(
-        spark,
-        config,
-        silver_events_df=silver_events_df,
-        products_df=products_df,
-        visual_sim_df=visual_sim_df,
-        visual_pairs_available=visual_pairs_available,
-        ref_utc=ref_utc,
-        n_trials=n_trials,
-        spark_parallelism=spark_parallelism,
-    )
+    inputs = _load_ranker_training_inputs(spark, config)
+    outcome = _build_folds_and_run_ranker_experiment(spark, config, inputs, resolved_opts)
 
     model_uri = f"models:/{config.ranker_model_fqn}@{outcome.promoted_alias}"
-    bestsellers_df, subcat_sim_df, cat_sim_df, p2p_packed_df = _materialize_similarity_feature_tables(
-        config,
-        silver_events_df=silver_events_df,
-        products_df=products_df,
-        visual_sim_df=visual_sim_df,
-        model_uri=model_uri,
-        ref_utc=ref_utc,
-    )
-    _warm_seed_lakebase_if_configured(
-        spark,
-        config,
-        products_df=products_df,
-        bestsellers_df=bestsellers_df,
-        subcat_sim_df=subcat_sim_df,
-        cat_sim_df=cat_sim_df,
-        p2p_packed_df=p2p_packed_df,
-        ref_utc=ref_utc,
-        lakebase_host=lakebase_host,
-        lakebase_database=lakebase_database,
-        lakebase_project_id=lakebase_project_id,
-        lakebase_branch_id=lakebase_branch_id,
-        lakebase_endpoint_id=lakebase_endpoint_id,
-    )
+    tables = _materialize_similarity_feature_tables(config, inputs, model_uri, ref_utc)
+    _warm_seed_lakebase_if_configured(spark, config, inputs.products_df, tables, resolved_opts)
     return outcome
 
 
@@ -365,7 +357,7 @@ def run_train_similarity_and_ranker(
 @click.option("--lakebase-branch-id", default=DEFAULT_LAKEBASE_BRANCH_ID, show_default=True)
 @click.option("--lakebase-endpoint-id", default=DEFAULT_LAKEBASE_ENDPOINT_ID, show_default=True)
 @click.option("--lakebase-database", default=DEFAULT_LAKEBASE_DATABASE, show_default=True)
-def main(
+def main(  # noqa: PLR0913
     catalog: str,
     experiment_path: str,
     trace_warehouse_id: str | None,
@@ -396,13 +388,15 @@ def main(
     outcome = run_train_similarity_and_ranker(
         spark=spark,
         config=config,
-        n_trials=n_trials,
-        spark_parallelism=spark_parallelism,
-        lakebase_host=resolved_host,
-        lakebase_database=lakebase_database,
-        lakebase_project_id=lakebase_project_id,
-        lakebase_branch_id=lakebase_branch_id,
-        lakebase_endpoint_id=lakebase_endpoint_id,
+        options=TrainRankerPipelineOptions(
+            n_trials=n_trials,
+            spark_parallelism=spark_parallelism,
+            lakebase_host=resolved_host,
+            lakebase_database=lakebase_database,
+            lakebase_project_id=lakebase_project_id,
+            lakebase_branch_id=lakebase_branch_id,
+            lakebase_endpoint_id=lakebase_endpoint_id,
+        ),
     )
     logger.info("Training complete: version={}, alias=@{}", outcome.model_version, outcome.promoted_alias)
     click.echo(

@@ -6,7 +6,12 @@ from typing import Any
 
 import pytest
 
-from src.python.modules.streaming.carousel_cascade import build_top_10_carousel
+from src.python.modules.streaming.carousel_cascade import (
+    CarouselExclusionSets,
+    CarouselLookupTables,
+    CarouselSnapshotContext,
+    build_top_10_carousel,
+)
 
 
 @pytest.fixture()
@@ -87,15 +92,21 @@ def test_build_top_10_carousel_enforces_exclusions_4_tiers_and_post_purchase_boo
     ]
     result = build_top_10_carousel(
         recent_events=recent_events,
-        p2p_candidates=cascade_lookup_fixtures["p2p"],
-        subcat_sim_lookup=cascade_lookup_fixtures["subcat"],
-        cat_sim_lookup=cascade_lookup_fixtures["cat"],
-        bestsellers_lookup=cascade_lookup_fixtures["bestsellers"],
-        excluded_30m={"PRD-SHOE-1", "PRD-EXCL-30M"},
-        excluded_cart_wishlist={"PRD-EXCL-CART"},
-        excluded_90d_purchased={"PRD-EXCL-90D"},
-        previous_rank_map={"PRD-CHINO-1": 6, "PRD-SHOE-2": 1},
-        previous_version=4,
+        lookups=CarouselLookupTables(
+            p2p_candidates=cascade_lookup_fixtures["p2p"],
+            subcat_sim_lookup=cascade_lookup_fixtures["subcat"],
+            cat_sim_lookup=cascade_lookup_fixtures["cat"],
+            bestsellers_lookup=cascade_lookup_fixtures["bestsellers"],
+        ),
+        exclusions=CarouselExclusionSets(
+            excluded_30m={"PRD-SHOE-1", "PRD-EXCL-30M"},
+            excluded_cart_wishlist={"PRD-EXCL-CART"},
+            excluded_90d_purchased={"PRD-EXCL-90D"},
+        ),
+        snapshot=CarouselSnapshotContext(
+            previous_rank_map={"PRD-CHINO-1": 6, "PRD-SHOE-2": 1},
+            previous_version=4,
+        ),
     )
 
     assert result.carousel_version == 5
@@ -162,15 +173,14 @@ def test_tier2_prioritizes_interacted_subcategory_bestsellers_before_similar_sub
     ]
     result = build_top_10_carousel(
         recent_events=recent_events,
-        p2p_candidates={},
-        subcat_sim_lookup=cascade_lookup_fixtures["subcat"],
-        cat_sim_lookup=cascade_lookup_fixtures["cat"],
-        bestsellers_lookup=cascade_lookup_fixtures["bestsellers"],
-        excluded_30m={"PRD-SHOE-1"},
-        excluded_cart_wishlist=set(),
-        excluded_90d_purchased=set(),
-        previous_rank_map={},
-        previous_version=0,
+        lookups=CarouselLookupTables(
+            p2p_candidates={},
+            subcat_sim_lookup=cascade_lookup_fixtures["subcat"],
+            cat_sim_lookup=cascade_lookup_fixtures["cat"],
+            bestsellers_lookup=cascade_lookup_fixtures["bestsellers"],
+        ),
+        exclusions=CarouselExclusionSets(excluded_30m={"PRD-SHOE-1"}),
+        snapshot=CarouselSnapshotContext(previous_rank_map={}, previous_version=0),
     )
 
     tier2_items = [item for item in result.items if item["provenance_tier"] == "SUBCAT_SIM_BESTSELLER"]

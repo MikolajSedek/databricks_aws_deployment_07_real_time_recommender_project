@@ -76,7 +76,7 @@ data_engineering_dev.gold.vw_ml_* (Upstream Gold Feature Views from Project 05)
 6. **Consuming Models in Databricks Apps & Real-Time APIs**:
    - For real-time scoring in Databricks Apps (FastAPI/Streamlit/AppKit), route requests through Databricks Model Serving endpoints using `WorkspaceClient.serving_endpoints.query()` or retrieve online features from Lakebase Postgres synced tables.
 7. **Decompose Training, HPO & Evaluation Pipelines into Small Single-Responsibility Functions**:
-   - Keep every training orchestrator, Optuna objective, feature prep step, evaluation helper, and governance function **≤ 70 physical lines** (target **15–35 lines**), **≤ 50 statements**, **McCabe CC < 10**, **nesting depth ≤ 3**, and **loop depth ≤ 2** (enforced by `ruff check` + `scripts/check_function_complexity.py`).
+   - Keep modules cohesive in the **100–500 line** sweet spot (**≤ 1,000-line** Pylint `C0302` warning ceiling; cohesion beats line count) and every training orchestrator, Optuna objective, feature prep step, evaluation helper, and governance function at **0–3 parameters** (**≤ 5** ceiling, `PLR0913` — group related settings into frozen `@dataclass`/`NamedTuple` configs or use keyword-only `*`), target **15–35 lines**, **≤ 50 statements**, **McCabe CC < 10**, and **cognitive complexity ≤ 15** (enforced by `ruff check`, `complexipy`, and Pylint `C0302`).
    - Keep top-level training entrypoints thin (20–35 lines), delegating dataset splitting, Optuna study execution, final model retraining, holdout evaluation, MLflow signature/artifact logging, and `@Champion`/`@Challenger` alias governance to cohesive helper functions.
 
 ---

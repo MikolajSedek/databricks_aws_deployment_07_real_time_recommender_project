@@ -12,6 +12,7 @@ from mlflow.exceptions import MlflowException
 from pytest_mock import MockerFixture
 
 from src.python.modules.evaluation.model_governance import (
+    RankerPromotionGate,
     compute_map_at_k,
     compute_ndcg_at_k,
     evaluate_and_promote_ranker,
@@ -65,8 +66,7 @@ def test_evaluate_and_promote_ranker_first_champion_and_previous_champion_rotati
         model_name_fqn="recommender_dev.ml_models.lgbm_product_similarity_ranker",
         candidate_version="1",
         test_fold=governance_test_fold,
-        min_ndcg_threshold=0.45,
-        client=mock_client,
+        gate=RankerPromotionGate(min_ndcg_threshold=0.45, client=mock_client),
     )
     assert first_decision.promoted_alias == "Champion"
     mock_client.set_registered_model_alias.assert_called_with(
@@ -88,9 +88,7 @@ def test_evaluate_and_promote_ranker_first_champion_and_previous_champion_rotati
         model_name_fqn="recommender_dev.ml_models.lgbm_product_similarity_ranker",
         candidate_version="2",
         test_fold=governance_test_fold,
-        min_ndcg_threshold=0.45,
-        min_ndcg_delta=0.005,
-        client=mock_client,
+        gate=RankerPromotionGate(min_ndcg_threshold=0.45, min_ndcg_delta=0.005, client=mock_client),
     )
     assert second_decision.promoted_alias == "Champion"
     mock_client.set_registered_model_alias.assert_any_call(

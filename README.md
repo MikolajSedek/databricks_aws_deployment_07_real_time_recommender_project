@@ -213,7 +213,6 @@ See **[`.github/workflows/README.md`](.github/workflows/README.md)** for workflo
 │   └── 02_lakebase_postgres_ddls_and_grants.sql # Reference Lakebase Postgres 17 serving tables, indexes, and GRANTs
 ├── scripts/
 │   ├── provision_zerobus_secret_scope.py    # Idempotent Databricks SDK Secret Scope + OAuth ACL provisioner
-│   ├── check_function_complexity.py         # AST complexity/length guard (<=70 lines, CC < 10)
 │   ├── generate_catalog_prompts.py          # 360-SKU catalog & 40 Gemini 3x3 grid prompt generator
 │   ├── slice_product_grids.py               # 3x3 PNG grid slicer -> 256x256 WebP + SVG fallback
 │   └── upload_images_to_volume.py           # UC Managed Volume image uploader

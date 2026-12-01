@@ -24,15 +24,22 @@ repos:
         exclude: ^(\.venv/|uv\.lock|apm\.lock\.yaml|\.secrets\.baseline)
 
       - id: ruff-check
-        name: ruff check (style + complexity)
+        name: ruff check (style, params & complexity)
         entry: uv run ruff check --fix src/python src/apps scripts tests
         language: system
         types: [python]
         pass_filenames: false
 
-      - id: function-complexity
-        name: function length, complexity & nesting guard
-        entry: uv run python scripts/check_function_complexity.py src/python src/apps scripts
+      - id: complexipy
+        name: complexipy (cognitive complexity <= 15)
+        entry: uv run complexipy --max-complexity-allowed 15 --failed src/python src/apps scripts
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: pylint-module-length
+        name: pylint max-module-lines (C0302 <= 1000)
+        entry: uv run pylint --recursive=y --disable=all --enable=too-many-lines --max-module-lines=1000 --score=no src/python src/apps scripts
         language: system
         types: [python]
         pass_filenames: false
@@ -76,6 +83,7 @@ repos:
         name: codespell
         entry: uv run codespell src/python tests README.md databricks.yml
         language: system
+        types: [python]
         pass_filenames: false
 
       - id: yamllint

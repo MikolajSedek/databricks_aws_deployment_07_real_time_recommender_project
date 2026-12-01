@@ -10,8 +10,10 @@ from typing import Any
 
 import click
 from loguru import logger
+from pydantic.dataclasses import dataclass
 
 from src.python.modules.features.visual_embeddings import (
+    ImageEncoderConfig,
     create_image_encoder,
     embed_stale_product_images,
     identify_stale_product_images,
@@ -27,24 +29,32 @@ from src.python.modules.utils.config import (
 )
 
 
+@dataclass(frozen=True)
+class LocalEmbeddingRunConfig:
+    """Validated encoder and cache settings for local CSV visual embedding generation."""
+
+    backend: str = VISUAL_EMBEDDING_DEFAULT_BACKEND
+    model_name: str = VISUAL_EMBEDDING_DEFAULT_MODEL
+    model_revision: str | None = VISUAL_EMBEDDING_DEFAULT_REVISION
+    batch_size: int = 32
+    force_recompute: bool = False
+
+
 def compute_local_embeddings_csv(
     *,
     manifest_path: Path,
     thumbnails_dir: Path,
     output_csv: Path,
-    backend: str = VISUAL_EMBEDDING_DEFAULT_BACKEND,
-    model_name: str = VISUAL_EMBEDDING_DEFAULT_MODEL,
-    model_revision: str | None = VISUAL_EMBEDDING_DEFAULT_REVISION,
-    batch_size: int = 32,
-    force_recompute: bool = False,
+    config: LocalEmbeddingRunConfig | None = None,
 ) -> dict[str, Any]:
     """Compute or incrementally update 1D image embeddings locally and persist to CSV."""
+    cfg = config or LocalEmbeddingRunConfig()
     started = time.monotonic()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     product_rows: list[dict[str, Any]] = list(manifest.get("products", []))
 
     existing_records = []
-    if output_csv.is_file() and not force_recompute:
+    if output_csv.is_file() and not cfg.force_recompute:
         existing_records = load_embeddings_from_csv(output_csv)
     existing_by_id = {rec.product_id: rec for rec in existing_records}
     existing_hashes = {rec.product_id: rec.image_sha256 for rec in existing_records}
@@ -64,10 +74,12 @@ def compute_local_embeddings_csv(
     newly_embedded = []
     if stale_records:
         encoder = create_image_encoder(
-            backend=backend,
-            model_name=model_name,
-            batch_size=batch_size,
-            model_revision=model_revision,
+            ImageEncoderConfig(
+                backend=cfg.backend,
+                model_name=cfg.model_name,
+                batch_size=cfg.batch_size,
+                model_revision=cfg.model_revision,
+            )
         )
         newly_embedded = embed_stale_product_images(
             stale_records=stale_records,
@@ -105,7 +117,7 @@ def compute_local_embeddings_csv(
 @click.option("--model-revision", default=VISUAL_EMBEDDING_DEFAULT_REVISION, show_default=True)
 @click.option("--batch-size", default=32, type=int, show_default=True)
 @click.option("--force-recompute", is_flag=True, default=False, help="Re-embed all images ignoring existing CSV cache.")
-def main(
+def main(  # noqa: PLR0913
     manifest_path: str,
     thumbnails_dir: str,
     output_csv: str,
@@ -120,11 +132,13 @@ def main(
         manifest_path=Path(manifest_path),
         thumbnails_dir=Path(thumbnails_dir),
         output_csv=Path(output_csv),
-        backend=backend,
-        model_name=model_name,
-        model_revision=model_revision or None,
-        batch_size=batch_size,
-        force_recompute=force_recompute,
+        config=LocalEmbeddingRunConfig(
+            backend=backend,
+            model_name=model_name,
+            model_revision=model_revision or None,
+            batch_size=batch_size,
+            force_recompute=force_recompute,
+        ),
     )
     click.echo(f"Local visual embeddings complete: {summary}")
 

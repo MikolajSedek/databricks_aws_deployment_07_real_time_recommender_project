@@ -7,7 +7,12 @@ from typing import Any
 import pytest
 from pytest_mock import MockerFixture
 
-from src.python.modules.utils.progress import ProgressTracker, format_ascii_progress_bar, iter_with_progress
+from src.python.modules.utils.progress import (
+    ProgressDisplayOptions,
+    ProgressTracker,
+    format_ascii_progress_bar,
+    iter_with_progress,
+)
 
 
 @pytest.fixture()
@@ -57,9 +62,11 @@ def test_iter_with_progress_drives_logbar_and_emits_loguru_milestones(
             items,
             desc="Processing test items",
             unit="sku",
-            log_interval_pct=50,
-            show_bar=True,
-            logbar_client=fake_client,
+            options=ProgressDisplayOptions(
+                log_interval_pct=50,
+                show_bar=True,
+                logbar_client=fake_client,
+            ),
         )
     )
 
@@ -80,7 +87,12 @@ def test_progress_tracker_handles_indeterminate_and_zero_step_updates(
     """Verify ProgressTracker ignores non-positive updates and logs indeterminate completion summary."""
     info_spy = mocker.patch("src.python.modules.utils.progress.logger.info")
 
-    with ProgressTracker("Streaming items", total=None, unit="msg", log_interval_items=3, show_bar=False) as tracker:
+    with ProgressTracker(
+        "Streaming items",
+        total=None,
+        unit="msg",
+        options=ProgressDisplayOptions(log_interval_items=3, show_bar=False),
+    ) as tracker:
         tracker.update(0)
         tracker.update(-1)
         for _ in range(5):

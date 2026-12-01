@@ -9,6 +9,7 @@ import pytest
 from pytest_mock import MockerFixture
 
 from src.python.modules.evaluation.uc_tracing import (
+    UcTraceMigrationConfig,
     configure_uc_experiment_tracing,
     is_databricks_tracking_uri,
     migrate_experiment_traces_to_uc,
@@ -75,30 +76,36 @@ def test_migrate_experiment_traces_to_uc_flows(
         r_span.set_outputs({"ok": True})
 
     outcome_replay = migrate_experiment_traces_to_uc(
-        source_experiment_name="/Shared/local_source_exp",
-        target_experiment_name="/Shared/local_target_uc_exp",
-        catalog_name="test_cat",
-        schema_name="ml_traces",
-        table_prefix="local_tgt",
+        UcTraceMigrationConfig(
+            source_experiment_name="/Shared/local_source_exp",
+            target_experiment_name="/Shared/local_target_uc_exp",
+            catalog_name="test_cat",
+            schema_name="ml_traces",
+            table_prefix="local_tgt",
+        )
     )
     assert outcome_replay.migration_method == "mlflow_trace_replay_to_uc"
     assert outcome_replay.migrated_trace_count >= 1
 
     outcome_idempotent = migrate_experiment_traces_to_uc(
-        source_experiment_name="/Shared/local_source_exp",
-        target_experiment_name="/Shared/local_target_uc_exp",
-        catalog_name="test_cat",
-        schema_name="ml_traces",
-        table_prefix="local_tgt",
+        UcTraceMigrationConfig(
+            source_experiment_name="/Shared/local_source_exp",
+            target_experiment_name="/Shared/local_target_uc_exp",
+            catalog_name="test_cat",
+            schema_name="ml_traces",
+            table_prefix="local_tgt",
+        )
     )
     assert outcome_idempotent.migration_method == "already_migrated_to_uc"
 
     outcome_missing_src = migrate_experiment_traces_to_uc(
-        source_experiment_name="/Shared/nonexistent_source_exp",
-        target_experiment_name="/Shared/local_target_uc_exp",
-        catalog_name="test_cat",
-        schema_name="ml_traces",
-        table_prefix="local_tgt",
+        UcTraceMigrationConfig(
+            source_experiment_name="/Shared/nonexistent_source_exp",
+            target_experiment_name="/Shared/local_target_uc_exp",
+            catalog_name="test_cat",
+            schema_name="ml_traces",
+            table_prefix="local_tgt",
+        )
     )
     assert outcome_missing_src.migration_method == "no_source_experiment"
 
@@ -110,12 +117,14 @@ def test_migrate_experiment_traces_to_uc_flows(
     )
     with caplog.at_level("WARNING"):
         fallback_outcome = migrate_experiment_traces_to_uc(
-            source_experiment_name="/Shared/local_source_exp",
-            target_experiment_name="/Shared/local_target_err_fallback",
-            catalog_name="test_cat",
-            schema_name="ml_traces",
-            table_prefix="err_tgt",
-            force_remigrate=True,
+            UcTraceMigrationConfig(
+                source_experiment_name="/Shared/local_source_exp",
+                target_experiment_name="/Shared/local_target_err_fallback",
+                catalog_name="test_cat",
+                schema_name="ml_traces",
+                table_prefix="err_tgt",
+                force_remigrate=True,
+            )
         )
     assert fallback_outcome.migration_method == "mlflow_trace_replay_to_uc"
     assert "databricks.migrations.migrate_traces_to_uc failed" in caplog.text
@@ -123,13 +132,15 @@ def test_migrate_experiment_traces_to_uc_flows(
     mock_dbx_mig = mocker.MagicMock()
     mock_import.return_value = mock_dbx_mig
     sdk_outcome = migrate_experiment_traces_to_uc(
-        source_experiment_name="/Shared/local_source_exp",
-        target_experiment_name="/Shared/local_target_sdk_exp",
-        catalog_name="test_cat",
-        schema_name="ml_traces",
-        table_prefix="sdk_tgt",
-        start_time_ms=1000,
-        force_remigrate=True,
+        UcTraceMigrationConfig(
+            source_experiment_name="/Shared/local_source_exp",
+            target_experiment_name="/Shared/local_target_sdk_exp",
+            catalog_name="test_cat",
+            schema_name="ml_traces",
+            table_prefix="sdk_tgt",
+            start_time_ms=1000,
+            force_remigrate=True,
+        )
     )
     assert sdk_outcome.migration_method == "databricks_migrations_sdk"
     mock_dbx_mig.run.assert_called_once()

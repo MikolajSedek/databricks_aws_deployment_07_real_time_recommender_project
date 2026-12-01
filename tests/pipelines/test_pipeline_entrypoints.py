@@ -15,7 +15,7 @@ from pyspark.sql import types as T
 from pytest_mock import MockerFixture
 
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog
-from src.python.modules.streaming.carousel_cascade import build_fallback_lookups_from_rows
+from src.python.modules.streaming.carousel_cascade import CarouselLookupTables, build_fallback_lookups_from_rows
 from src.python.modules.utils.config import PRICE_CATEGORIES, RecommenderProjectConfig
 from src.python.pipelines import (
     bootstrap_catalog_and_backfill,
@@ -263,13 +263,15 @@ def test_launch_realtime_carousel_stream_configures_native_lakebase_sink(
     result = run_realtime_carousel_stream.launch_realtime_carousel_stream(
         spark=fake_spark,
         config=config,
-        lakebase_endpoint_ref="recommender-oltp-dev.production.primary",
-        lakebase_database="databricks_postgres",
-        sink_mode="native",
-        sink_batch_size=500,
-        sink_batch_interval="100 milliseconds",
-        trigger_mode=trigger_mode,
-        trigger_seconds=2,
+        options=run_realtime_carousel_stream.CarouselStreamOptions(
+            lakebase_endpoint_ref="recommender-oltp-dev.production.primary",
+            lakebase_database="databricks_postgres",
+            sink_mode="native",
+            sink_batch_size=500,
+            sink_batch_interval="100 milliseconds",
+            trigger_mode=trigger_mode,
+            trigger_seconds=2,
+        ),
     )
 
     assert result is fake_query
@@ -286,10 +288,18 @@ def test_launch_realtime_carousel_stream_configures_native_lakebase_sink(
     assert option_map["checkpointLocation"].endswith("/realtime_carousel_v2_native")
 
 
-def test_sync_product_thumbnails_to_volume_copies_studio_assets(tmp_path: Path) -> None:
-    """Verify DAB-synced studio WebP thumbnails copy directly into the target UC Volume directory."""
-    src_dir = tmp_path / "sliced_thumbnails"
-    dst_dir = tmp_path / "volume_images"
+@pytest.mark.parametrize(
+    ("max_workers",),
+    [(1,), (4,)],
+    ids=["sequential", "multithreaded"],
+)
+def test_sync_product_thumbnails_to_volume_copies_studio_assets(
+    tmp_path: Path,
+    max_workers: int,
+) -> None:
+    """Verify DAB-synced studio WebP copies and synthesized fallback cards match across sequential and threaded runs."""
+    src_dir = tmp_path / f"sliced_thumbnails_{max_workers}"
+    dst_dir = tmp_path / f"volume_images_{max_workers}"
     src_dir.mkdir()
     (src_dir / "PRD-001.webp").write_bytes(b"RIFF-webp-1")
     (src_dir / "PRD-002.webp").write_bytes(b"RIFF-webp-2")
@@ -312,18 +322,48 @@ def test_sync_product_thumbnails_to_volume_copies_studio_assets(tmp_path: Path) 
             "subcategory": "Women_Boots",
             "unit_price_usd": 190.0,
         },
+        {
+            "product_id": "PRD-003",
+            "product_name": "Boot Three",
+            "brand": "Velaire",
+            "category": "Women_Footwear",
+            "subcategory": "Women_Boots",
+            "unit_price_usd": 210.0,
+        },
     ]
     copied_studio, fallback_written = bootstrap_catalog_and_backfill._sync_product_thumbnails_to_volume(
         products=sample_products,
         volume_dir=dst_dir,
         sliced_thumbnails_dir=src_dir,
+        max_workers=max_workers,
     )
     assert copied_studio == 2
-    assert fallback_written == 0
+    assert fallback_written == 1
     assert (dst_dir / "PRD-001.webp").read_bytes() == b"RIFF-webp-1"
     assert (dst_dir / "PRD-002.webp").read_bytes() == b"RIFF-webp-2"
+    assert (dst_dir / "PRD-003.webp").is_file()
     assert (dst_dir / "PRD-001.svg").is_file()
+    assert (dst_dir / "PRD-003.svg").is_file()
     assert not (dst_dir / "README.txt").exists()
+
+
+def test_sync_product_thumbnails_to_volume_propagates_worker_os_error(
+    tmp_path: Path,
+    mocker: MockerFixture,
+) -> None:
+    """Verify OSError raised by a thumbnail sync worker thread propagates cleanly."""
+    mocker.patch(
+        "src.python.pipelines.bootstrap_catalog_and_backfill._sync_single_product_thumbnail",
+        side_effect=OSError("simulated UC Volume FUSE error"),
+    )
+    sample_products = [{"product_id": "PRD-001"}, {"product_id": "PRD-002"}]
+    with pytest.raises(OSError, match="simulated UC Volume FUSE error"):
+        bootstrap_catalog_and_backfill._sync_product_thumbnails_to_volume(
+            products=sample_products,
+            volume_dir=tmp_path / "vol",
+            sliced_thumbnails_dir=None,
+            max_workers=2,
+        )
 
 
 def test_bootstrap_refuses_destructive_overwrite_on_non_empty_raw_events(
@@ -343,10 +383,12 @@ def test_bootstrap_refuses_destructive_overwrite_on_non_empty_raw_events(
         bootstrap_catalog_and_backfill.run_bootstrap_catalog_and_backfill(
             spark=fake_spark,
             config=config,
-            num_users=5,
-            sessions_per_user=1,
-            write_fallback_images=False,
-            force_overwrite_raw=False,
+            options=bootstrap_catalog_and_backfill.BackfillRunOptions(
+                num_users=5,
+                sessions_per_user=1,
+                write_fallback_images=False,
+                force_overwrite_raw=False,
+            ),
         )
 
 
@@ -386,10 +428,12 @@ def test_build_warm_seed_snapshots_populates_initial_version_1_carousels() -> No
                 "recent_events_20_json": "[]",
             }
         ],
-        p2p_packed_rows=[],
-        subcat_sim_lookup=subcat_l,
-        cat_sim_lookup=cat_l,
-        bestsellers_lookup=bs_l,
+        lookups=CarouselLookupTables(
+            p2p_candidates={},
+            subcat_sim_lookup=subcat_l,
+            cat_sim_lookup=cat_l,
+            bestsellers_lookup=bs_l,
+        ),
     )
     assert len(snapshots) == 1
     assert snapshots[0]["carousel_version"] == 1

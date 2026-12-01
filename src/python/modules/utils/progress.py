@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import sys
 import time
 from collections.abc import Iterable, Iterator, Sized
@@ -20,6 +21,17 @@ DEFAULT_BAR_WIDTH: int = 20  # Character width of ASCII progress bar logged via 
 DEFAULT_LOG_INTERVAL_PCT: int = 20  # Loguru milestone step in percent (e.g., 20 -> 20%, 40%, 60%, 80%, 100%)
 DEFAULT_LOGBAR_OUTPUT_INTERVAL: int = 1  # Refresh cadence (in steps) passed to LogBar.pb
 DEFAULT_MIN_ITEMS_FOR_BAR: int = 2  # Minimum item count before opening a LogBar progress bar
+
+
+@dataclasses.dataclass(frozen=True)
+class ProgressDisplayOptions:
+    """Optional cadence, bar width, and LogBar backend overrides for progress reporting."""
+
+    log_interval_pct: int = DEFAULT_LOG_INTERVAL_PCT
+    log_interval_items: int = 250
+    bar_width: int = DEFAULT_BAR_WIDTH
+    show_bar: bool | None = None
+    logbar_client: Any | None = None
 
 
 def format_ascii_progress_bar(
@@ -50,26 +62,23 @@ class ProgressTracker:
         total: int | None = None,
         *,
         unit: str = "item",
-        log_interval_pct: int = DEFAULT_LOG_INTERVAL_PCT,
-        log_interval_items: int = 250,
-        bar_width: int = DEFAULT_BAR_WIDTH,
-        show_bar: bool | None = None,
-        logbar_client: Any | None = None,
+        options: ProgressDisplayOptions | None = None,
     ) -> None:
-        """Initialize progress tracker with description, optional total count, and logging cadence."""
+        """Initialize progress tracker with description, optional total count, and display options."""
+        opts = options or ProgressDisplayOptions()
         self._desc = desc
         self._total = total
         self._unit = unit
-        self._log_interval_pct = max(1, min(100, int(log_interval_pct)))
-        self._log_interval_items = max(1, int(log_interval_items))
-        self._bar_width = max(5, int(bar_width))
+        self._log_interval_pct = max(1, min(100, int(opts.log_interval_pct)))
+        self._log_interval_items = max(1, int(opts.log_interval_items))
+        self._bar_width = max(5, int(opts.bar_width))
         self._completed = 0
         self._started_at = time.monotonic()
         self._next_pct_milestone = self._log_interval_pct
         self._next_item_milestone = self._log_interval_items
         is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)() or getattr(sys.stderr, "isatty", lambda: False)())
-        self._use_logbar = is_tty if show_bar is None else bool(show_bar)
-        self._logbar_client = logbar_client
+        self._use_logbar = is_tty if opts.show_bar is None else bool(opts.show_bar)
+        self._logbar_client = opts.logbar_client
         self._pb: Any | None = None
 
     def __enter__(self) -> ProgressTracker:
@@ -146,25 +155,14 @@ def iter_with_progress(
     *,
     total: int | None = None,
     unit: str = "item",
-    log_interval_pct: int = DEFAULT_LOG_INTERVAL_PCT,
-    log_interval_items: int = 250,
-    show_bar: bool | None = None,
-    logbar_client: Any | None = None,
+    options: ProgressDisplayOptions | None = None,
 ) -> Iterator[T]:
     """Iterate over `items` with an optional `LogBar` progress bar and Loguru ASCII milestone progress logging."""
     resolved_total = total
     if resolved_total is None and isinstance(items, Sized):
         resolved_total = len(items)
 
-    with ProgressTracker(
-        desc=desc,
-        total=resolved_total,
-        unit=unit,
-        log_interval_pct=log_interval_pct,
-        log_interval_items=log_interval_items,
-        show_bar=show_bar,
-        logbar_client=logbar_client,
-    ) as tracker:
+    with ProgressTracker(desc=desc, total=resolved_total, unit=unit, options=options) as tracker:
         for item in items:
             yield item
             tracker.update(1)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
@@ -15,6 +16,8 @@ from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
 
 from src.python.modules.features.similarity_engineering import (
+    CandidateAuxiliaryTables,
+    ProductCandidateConfig,
     build_category_subcategory_bestsellers,
     build_product_to_product_candidates,
     build_subcategory_and_category_similarities,
@@ -64,6 +67,32 @@ class RankingFoldDataset:
     fold_name: str
 
 
+@dataclass(frozen=True)
+class DisjointFoldWindowSpec:
+    """Sliding point-in-time day offsets and candidate cap governing Train/Val/Test ranking folds."""
+
+    top_k_candidates: int = 50
+    train_feature_days_start: int = DEFAULT_TRAIN_FEATURE_DAYS_START
+    train_feature_days_end: int = DEFAULT_TRAIN_FEATURE_DAYS_END
+    train_label_days_end: int = DEFAULT_TRAIN_LABEL_DAYS_END
+    val_feature_days_start: int = DEFAULT_VAL_FEATURE_DAYS_START
+    val_feature_days_end: int = DEFAULT_VAL_FEATURE_DAYS_END
+    val_label_days_end: int = DEFAULT_VAL_LABEL_DAYS_END
+    test_feature_days_start: int = DEFAULT_TEST_FEATURE_DAYS_START
+    test_feature_days_end: int = DEFAULT_TEST_FEATURE_DAYS_END
+
+
+@dataclasses.dataclass(frozen=True)
+class _SingleFoldSpec:
+    """Concrete feature/label timestamp boundaries and candidate cap for one disjoint fold."""
+
+    feature_start: datetime
+    feature_end: datetime
+    label_end: datetime
+    fold_name: str
+    top_k_candidates: int = 50
+
+
 def _compute_ndcg_at_k_numpy(labels: np.ndarray, scores: np.ndarray, group_sizes: list[int], k: int = 10) -> float:
     """Compute mean NDCG@K across ranking query groups without circular module imports."""
     ndcgs: list[float] = []
@@ -88,7 +117,6 @@ def _extract_future_relevance_labels(
     window_seconds: int = DEFAULT_SECONDS_IN_DAY,
 ) -> DataFrame:
     """Extract graded relevance (0..4) from future label window within time window after anchor interaction."""
-    # Palantir style guide: Decompose complex join condition into named Column variables
     same_user = F.col("a.user_id") == F.col("b.user_id")
     diff_product = F.col("a.product_id") != F.col("b.product_id")
     is_forward = F.col("b.event_timestamp") >= F.col("a.event_timestamp")
@@ -125,7 +153,6 @@ def _extract_future_relevance_labels(
         F.sum(F.when(F.col("b.event_type") == F.lit("PRODUCT_CLICK"), F.lit(1)).otherwise(F.lit(0))).alias("click_cnt"),
     )
 
-    # Palantir style guide: Extract sub-expressions and isolate derivations from projections
     click_relevance_expr = (
         F.when(F.col("click_cnt") >= F.lit(2), F.lit(RELEVANCE_REPEAT_CLICK))
         .when(F.col("click_cnt") == F.lit(1), F.lit(RELEVANCE_SINGLE_CLICK))
@@ -186,22 +213,18 @@ def _convert_candidates_to_fold_dataset(joined_df: DataFrame, fold_name: str) ->
 def _build_single_disjoint_fold(
     silver_events_df: DataFrame,
     products_df: DataFrame,
-    feature_start: datetime,
-    feature_end: datetime,
-    label_end: datetime,
-    fold_name: str,
+    fold_spec: _SingleFoldSpec,
     visual_sim_df: DataFrame | None = None,
-    top_k_candidates: int = 50,
 ) -> RankingFoldDataset:
     """Compute Stage-1 features inside [feature_start, feature_end) and graded labels in [feature_end, label_end)."""
     logger.debug(
         "Constructing disjoint fold '{}': features=[{}, {}), labels=[{}, {}), top_k={}.",
-        fold_name,
-        feature_start.isoformat(),
-        feature_end.isoformat(),
-        feature_end.isoformat(),
-        label_end.isoformat(),
-        top_k_candidates,
+        fold_spec.fold_name,
+        fold_spec.feature_start.isoformat(),
+        fold_spec.feature_end.isoformat(),
+        fold_spec.feature_end.isoformat(),
+        fold_spec.label_end.isoformat(),
+        fold_spec.top_k_candidates,
     )
     base_events = (
         silver_events_df
@@ -212,24 +235,26 @@ def _build_single_disjoint_fold(
     )
 
     feature_events = base_events.filter(
-        (F.col("event_timestamp") >= F.lit(feature_start).cast("timestamp"))
-        & (F.col("event_timestamp") < F.lit(feature_end).cast("timestamp"))
+        (F.col("event_timestamp") >= F.lit(fold_spec.feature_start).cast("timestamp"))
+        & (F.col("event_timestamp") < F.lit(fold_spec.feature_end).cast("timestamp"))
     )
     label_events = base_events.filter(
-        (F.col("event_timestamp") >= F.lit(feature_end).cast("timestamp"))
-        & (F.col("event_timestamp") < F.lit(label_end).cast("timestamp"))
+        (F.col("event_timestamp") >= F.lit(fold_spec.feature_end).cast("timestamp"))
+        & (F.col("event_timestamp") < F.lit(fold_spec.label_end).cast("timestamp"))
     )
 
-    scored_feat = score_events_with_points_and_decay(feature_events, reference_time=feature_end)
+    scored_feat = score_events_with_points_and_decay(feature_events, reference_time=fold_spec.feature_end)
     bestsellers_df = build_category_subcategory_bestsellers(scored_feat, products_df)
     subcat_sim_df, _ = build_subcategory_and_category_similarities(scored_feat, products_df)
     candidates_df = build_product_to_product_candidates(
         scored_events_df=scored_feat,
         products_df=products_df,
-        bestsellers_df=bestsellers_df,
-        subcat_sim_df=subcat_sim_df,
-        visual_sim_df=visual_sim_df,
-        top_k_candidates=top_k_candidates,
+        aux_tables=CandidateAuxiliaryTables(
+            bestsellers_df=bestsellers_df,
+            subcat_sim_df=subcat_sim_df,
+            visual_sim_df=visual_sim_df,
+        ),
+        config=ProductCandidateConfig(top_k_candidates=fold_spec.top_k_candidates),
     )
 
     label_pairs = _extract_future_relevance_labels(label_events)
@@ -242,23 +267,16 @@ def _build_single_disjoint_fold(
         "anchor_product_id", "candidate_product_id", *RANKER_FEATURE_COLUMNS, "relevance_label"
     ).orderBy("anchor_product_id", "candidate_product_id")
 
-    return _convert_candidates_to_fold_dataset(final_fold_df, fold_name=fold_name)
+    return _convert_candidates_to_fold_dataset(final_fold_df, fold_name=fold_spec.fold_name)
 
 
 def build_disjoint_ranking_folds(
     silver_events_df: DataFrame,
     products_df: DataFrame,
     reference_time: datetime,
+    *,
     visual_sim_df: DataFrame | None = None,
-    top_k_candidates: int = 50,
-    train_feature_days_start: int = DEFAULT_TRAIN_FEATURE_DAYS_START,
-    train_feature_days_end: int = DEFAULT_TRAIN_FEATURE_DAYS_END,
-    train_label_days_end: int = DEFAULT_TRAIN_LABEL_DAYS_END,
-    val_feature_days_start: int = DEFAULT_VAL_FEATURE_DAYS_START,
-    val_feature_days_end: int = DEFAULT_VAL_FEATURE_DAYS_END,
-    val_label_days_end: int = DEFAULT_VAL_LABEL_DAYS_END,
-    test_feature_days_start: int = DEFAULT_TEST_FEATURE_DAYS_START,
-    test_feature_days_end: int = DEFAULT_TEST_FEATURE_DAYS_END,
+    window_spec: DisjointFoldWindowSpec | None = None,
 ) -> tuple[RankingFoldDataset, RankingFoldDataset, RankingFoldDataset]:
     """Construct strictly disjoint Train, Validation, and Holdout Test [Feature -> Label] folds.
 
@@ -272,47 +290,42 @@ def build_disjoint_ranking_folds(
 
     Static product visual similarity (`visual_sim_df`) is time-invariant because it is derived from
     catalog product photography rather than future user interactions, so it introduces no temporal
-    target leakage across folds. Note that visual-only cold-start candidates carry zero behavioral
-    features and typically receive label 0 during training, so Stage-2 ranker lift on zero-click
-    items remains modest relative to Stage-1 visual retrieval.
+    target leakage across folds.
     """
+    spec = window_spec or DisjointFoldWindowSpec()
     t_ref = reference_time.astimezone(UTC) if reference_time.tzinfo else reference_time.replace(tzinfo=UTC)
     logger.info(
         "Building disjoint temporal ranking folds at reference_time={} (top_k_candidates={}, visual_sim={}).",
         t_ref.isoformat(),
-        top_k_candidates,
+        spec.top_k_candidates,
         visual_sim_df is not None,
     )
 
-    train_fold = _build_single_disjoint_fold(
-        silver_events_df=silver_events_df,
-        products_df=products_df,
-        feature_start=t_ref - timedelta(days=train_feature_days_start),
-        feature_end=t_ref - timedelta(days=train_feature_days_end),
-        label_end=t_ref - timedelta(days=train_label_days_end),
-        fold_name="train",
-        visual_sim_df=visual_sim_df,
-        top_k_candidates=top_k_candidates,
+    fold_specs = (
+        _SingleFoldSpec(
+            feature_start=t_ref - timedelta(days=spec.train_feature_days_start),
+            feature_end=t_ref - timedelta(days=spec.train_feature_days_end),
+            label_end=t_ref - timedelta(days=spec.train_label_days_end),
+            fold_name="train",
+            top_k_candidates=spec.top_k_candidates,
+        ),
+        _SingleFoldSpec(
+            feature_start=t_ref - timedelta(days=spec.val_feature_days_start),
+            feature_end=t_ref - timedelta(days=spec.val_feature_days_end),
+            label_end=t_ref - timedelta(days=spec.val_label_days_end),
+            fold_name="validation",
+            top_k_candidates=spec.top_k_candidates,
+        ),
+        _SingleFoldSpec(
+            feature_start=t_ref - timedelta(days=spec.test_feature_days_start),
+            feature_end=t_ref - timedelta(days=spec.test_feature_days_end),
+            label_end=t_ref,
+            fold_name="holdout_test",
+            top_k_candidates=spec.top_k_candidates,
+        ),
     )
-    val_fold = _build_single_disjoint_fold(
-        silver_events_df=silver_events_df,
-        products_df=products_df,
-        feature_start=t_ref - timedelta(days=val_feature_days_start),
-        feature_end=t_ref - timedelta(days=val_feature_days_end),
-        label_end=t_ref - timedelta(days=val_label_days_end),
-        fold_name="validation",
-        visual_sim_df=visual_sim_df,
-        top_k_candidates=top_k_candidates,
-    )
-    test_fold = _build_single_disjoint_fold(
-        silver_events_df=silver_events_df,
-        products_df=products_df,
-        feature_start=t_ref - timedelta(days=test_feature_days_start),
-        feature_end=t_ref - timedelta(days=test_feature_days_end),
-        label_end=t_ref,
-        fold_name="holdout_test",
-        visual_sim_df=visual_sim_df,
-        top_k_candidates=top_k_candidates,
+    train_fold, val_fold, test_fold = (
+        _build_single_disjoint_fold(silver_events_df, products_df, fs, visual_sim_df=visual_sim_df) for fs in fold_specs
     )
     return train_fold, val_fold, test_fold
 

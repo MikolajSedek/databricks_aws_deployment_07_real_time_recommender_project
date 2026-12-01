@@ -7,6 +7,7 @@ Implements the official Databricks MLflow 3 Unity Catalog tracing and migration 
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import os
 from typing import Any
@@ -27,6 +28,37 @@ class TraceMigrationOutcome:
     migration_method: str
     migrated_trace_count: int
     migrated_trace_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class UcTraceMigrationConfig:
+    """Validated source/target experiment coordinates and options for Unity Catalog trace migration."""
+
+    source_experiment_name: str
+    target_experiment_name: str
+    catalog_name: str
+    schema_name: str
+    table_prefix: str
+    sql_warehouse_id: str | None = None
+    start_time_ms: int | None = None
+    force_remigrate: bool = False
+
+    @property
+    def prefix_fqn(self) -> str:
+        """Return three-level Unity Catalog trace table prefix."""
+        return f"{self.catalog_name}.{self.schema_name}.{self.table_prefix}"
+
+
+@dataclasses.dataclass(frozen=True)
+class _TraceMigrationContext:
+    """Resolved experiment IDs and prefix metadata shared between SDK migration and replay fallback."""
+
+    source_experiment_name: str
+    target_experiment_name: str
+    source_exp_id: str
+    target_exp_id: str
+    prefix_fqn: str
+    start_time_ms: int | None = None
 
 
 def is_databricks_tracking_uri(tracking_uri: str | None = None) -> bool:
@@ -127,41 +159,34 @@ def _replay_trace_spans(source_trace: Any, source_experiment_id: str) -> str | N
     return mlflow.get_last_active_trace_id()
 
 
-def _try_databricks_sdk_trace_migration(
-    source_experiment_name: str,
-    target_experiment_name: str,
-    source_exp_id: str,
-    target_exp_id: str,
-    prefix_fqn: str,
-    start_time_ms: int | None,
-) -> TraceMigrationOutcome | None:
+def _try_databricks_sdk_trace_migration(ctx: _TraceMigrationContext) -> TraceMigrationOutcome | None:
     """Attempt native server-side trace migration via `databricks.migrations`, returning None to fall back to replay."""
     try:
         dbx_mod = importlib.import_module("databricks.migrations.migrate_traces_to_uc")
         kwargs: dict[str, Any] = {
-            "source_experiment_id": source_exp_id,
-            "target_experiment_id": target_exp_id,
+            "source_experiment_id": ctx.source_exp_id,
+            "target_experiment_id": ctx.target_exp_id,
         }
-        if start_time_ms is not None:
-            kwargs["start_time_ms"] = start_time_ms
+        if ctx.start_time_ms is not None:
+            kwargs["start_time_ms"] = ctx.start_time_ms
         dbx_mod.run(**kwargs)
         mlflow.set_experiment_tags(
             {
-                "migrated_from_experiment_id": source_exp_id,
-                "uc_trace_prefix_fqn": prefix_fqn,
+                "migrated_from_experiment_id": ctx.source_exp_id,
+                "uc_trace_prefix_fqn": ctx.prefix_fqn,
             }
         )
         logger.info(
             "Migrated traces via databricks.migrations SDK from experiment '{}' ({}) -> '{}' ({}).",
-            source_experiment_name,
-            source_exp_id,
-            target_experiment_name,
-            target_exp_id,
+            ctx.source_experiment_name,
+            ctx.source_exp_id,
+            ctx.target_experiment_name,
+            ctx.target_exp_id,
         )
         return TraceMigrationOutcome(
-            source_experiment_id=source_exp_id,
-            target_experiment_id=target_exp_id,
-            uc_trace_prefix_fqn=prefix_fqn,
+            source_experiment_id=ctx.source_exp_id,
+            target_experiment_id=ctx.target_exp_id,
+            uc_trace_prefix_fqn=ctx.prefix_fqn,
             migration_method="databricks_migrations_sdk",
             migrated_trace_count=0,
             migrated_trace_ids=(),
@@ -169,35 +194,32 @@ def _try_databricks_sdk_trace_migration(
     except ModuleNotFoundError:
         logger.info(
             "databricks.migrations SDK is not installed; falling back to MLflow trace replay for '{}' -> '{}'.",
-            source_experiment_name,
-            target_experiment_name,
+            ctx.source_experiment_name,
+            ctx.target_experiment_name,
         )
     except Exception as exc:
         logger.warning(
             "databricks.migrations.migrate_traces_to_uc failed for '{}' -> '{}'; falling back to trace replay: {}",
-            source_experiment_name,
-            target_experiment_name,
+            ctx.source_experiment_name,
+            ctx.target_experiment_name,
             exc,
         )
     return None
 
 
-def _replay_experiment_traces_to_target(
-    source_exp_id: str,
-    target_exp_id: str,
-    prefix_fqn: str,
-    start_time_ms: int | None,
-) -> TraceMigrationOutcome:
+def _replay_experiment_traces_to_target(ctx: _TraceMigrationContext) -> TraceMigrationOutcome:
     """Query source experiment traces via MLflow API and replay each span tree into the active UC experiment."""
-    filter_str = f"trace.timestamp_ms >= {start_time_ms}" if start_time_ms is not None else None
+    filter_str = f"trace.timestamp_ms >= {ctx.start_time_ms}" if ctx.start_time_ms is not None else None
     source_traces = mlflow.search_traces(
-        locations=[source_exp_id],
+        locations=[ctx.source_exp_id],
         filter_string=filter_str,
         return_type="list",
         include_spans=True,
     )
     migrated_ids = [
-        new_id for src_trace in source_traces if (new_id := _replay_trace_spans(src_trace, source_exp_id)) is not None
+        new_id
+        for src_trace in source_traces
+        if (new_id := _replay_trace_spans(src_trace, ctx.source_exp_id)) is not None
     ]
 
     if hasattr(mlflow, "flush_trace_async_logging"):
@@ -205,38 +227,29 @@ def _replay_experiment_traces_to_target(
 
     mlflow.set_experiment_tags(
         {
-            "migrated_from_experiment_id": source_exp_id,
+            "migrated_from_experiment_id": ctx.source_exp_id,
             "migrated_trace_count": str(len(migrated_ids)),
-            "uc_trace_prefix_fqn": prefix_fqn,
+            "uc_trace_prefix_fqn": ctx.prefix_fqn,
         }
     )
     logger.info(
         "Replayed {} traces from experiment_id={} into target_experiment_id={} (prefix='{}').",
         len(migrated_ids),
-        source_exp_id,
-        target_exp_id,
-        prefix_fqn,
+        ctx.source_exp_id,
+        ctx.target_exp_id,
+        ctx.prefix_fqn,
     )
     return TraceMigrationOutcome(
-        source_experiment_id=source_exp_id,
-        target_experiment_id=target_exp_id,
-        uc_trace_prefix_fqn=prefix_fqn,
+        source_experiment_id=ctx.source_exp_id,
+        target_experiment_id=ctx.target_exp_id,
+        uc_trace_prefix_fqn=ctx.prefix_fqn,
         migration_method="mlflow_trace_replay_to_uc",
         migrated_trace_count=len(migrated_ids),
         migrated_trace_ids=tuple(migrated_ids),
     )
 
 
-def migrate_experiment_traces_to_uc(
-    source_experiment_name: str,
-    target_experiment_name: str,
-    catalog_name: str,
-    schema_name: str,
-    table_prefix: str,
-    sql_warehouse_id: str | None = None,
-    start_time_ms: int | None = None,
-    force_remigrate: bool = False,
-) -> TraceMigrationOutcome:
+def migrate_experiment_traces_to_uc(config: UcTraceMigrationConfig) -> TraceMigrationOutcome:
     """Migrate existing MLflow traces from legacy experiment storage to Unity Catalog Delta tables.
 
     Follows the 3-step idempotent migration protocol:
@@ -244,18 +257,18 @@ def migrate_experiment_traces_to_uc(
     2. Short-circuit via experiment tags when the source was already migrated (unless `force_remigrate=True`).
     3. Prefer `databricks.migrations.migrate_traces_to_uc`, falling back to MLflow span replay.
     """
-    prefix_fqn = f"{catalog_name}.{schema_name}.{table_prefix}"
+    prefix_fqn = config.prefix_fqn
     target_exp_id = configure_uc_experiment_tracing(
-        experiment_name=target_experiment_name,
-        catalog_name=catalog_name,
-        schema_name=schema_name,
-        table_prefix=table_prefix,
-        sql_warehouse_id=sql_warehouse_id,
+        experiment_name=config.target_experiment_name,
+        catalog_name=config.catalog_name,
+        schema_name=config.schema_name,
+        table_prefix=config.table_prefix,
+        sql_warehouse_id=config.sql_warehouse_id,
     )
 
-    source_exp = mlflow.get_experiment_by_name(source_experiment_name)
+    source_exp = mlflow.get_experiment_by_name(config.source_experiment_name)
     if source_exp is None or str(source_exp.experiment_id) == target_exp_id:
-        logger.debug("No distinct legacy source experiment '{}' to migrate.", source_experiment_name)
+        logger.debug("No distinct legacy source experiment '{}' to migrate.", config.source_experiment_name)
         return TraceMigrationOutcome(
             source_experiment_id=None,
             target_experiment_id=target_exp_id,
@@ -268,7 +281,7 @@ def migrate_experiment_traces_to_uc(
     source_exp_id = str(source_exp.experiment_id)
     target_exp = mlflow.get_experiment(target_exp_id)
     target_tags = dict(getattr(target_exp, "tags", {}) or {})
-    if not force_remigrate and target_tags.get("migrated_from_experiment_id") == source_exp_id:
+    if not config.force_remigrate and target_tags.get("migrated_from_experiment_id") == source_exp_id:
         logger.info("Skipping trace migration: source_experiment_id={} already migrated to UC.", source_exp_id)
         return TraceMigrationOutcome(
             source_experiment_id=source_exp_id,
@@ -279,23 +292,19 @@ def migrate_experiment_traces_to_uc(
             migrated_trace_ids=(),
         )
 
-    sdk_outcome = _try_databricks_sdk_trace_migration(
-        source_experiment_name=source_experiment_name,
-        target_experiment_name=target_experiment_name,
+    ctx = _TraceMigrationContext(
+        source_experiment_name=config.source_experiment_name,
+        target_experiment_name=config.target_experiment_name,
         source_exp_id=source_exp_id,
         target_exp_id=target_exp_id,
         prefix_fqn=prefix_fqn,
-        start_time_ms=start_time_ms,
+        start_time_ms=config.start_time_ms,
     )
+    sdk_outcome = _try_databricks_sdk_trace_migration(ctx)
     if sdk_outcome is not None:
         return sdk_outcome
 
-    return _replay_experiment_traces_to_target(
-        source_exp_id=source_exp_id,
-        target_exp_id=target_exp_id,
-        prefix_fqn=prefix_fqn,
-        start_time_ms=start_time_ms,
-    )
+    return _replay_experiment_traces_to_target(ctx)
 
 
 def migrate_v1_uc_traces_to_v2(

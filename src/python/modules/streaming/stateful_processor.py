@@ -13,7 +13,12 @@ from pydantic.dataclasses import dataclass
 from pyspark.sql import DataFrame
 from pyspark.sql.types import LongType, StringType, StructField, StructType
 
-from src.python.modules.streaming.carousel_cascade import build_top_10_carousel
+from src.python.modules.streaming.carousel_cascade import (
+    CarouselExclusionSets,
+    CarouselLookupTables,
+    CarouselSnapshotContext,
+    build_top_10_carousel,
+)
 from src.python.modules.utils.config import (
     ACTIVE_CART_WISHLIST_TTL_MS,
     CAROUSEL_SIZE,
@@ -88,7 +93,9 @@ def _build_recent_event_record(
 ) -> dict[str, Any]:
     """Build a normalized recent-event dictionary for RocksDB and Lakebase serving."""
     unit_price_raw = rec.get("unit_price_usd")
-    unit_price = round(0.0 if _is_missing_scalar(unit_price_raw) else float(unit_price_raw), 2)
+    unit_price = round(
+        0.0 if unit_price_raw is None or _is_missing_scalar(unit_price_raw) else float(unit_price_raw), 2
+    )
     price_cat_raw = rec.get("price_category")
     price_category = (
         classify_price_category(unit_price)
@@ -98,7 +105,7 @@ def _build_recent_event_record(
     points_raw = rec.get("event_points")
     event_points = (
         float(EVENT_POINTS.get(evt_type, _DEFAULT_EVENT_POINTS))
-        if _is_missing_scalar(points_raw)
+        if points_raw is None or _is_missing_scalar(points_raw)
         else float(points_raw)
     )
     return {
@@ -360,16 +367,22 @@ class UserRecommenderStatefulProcessor(_BaseStatefulProcessor):  # type: ignore[
 
         carousel = build_top_10_carousel(
             recent_events=recent_events,
-            p2p_candidates=p2p_candidates,
-            subcat_sim_lookup=lookup_bundle.subcat_sim_lookup,
-            cat_sim_lookup=lookup_bundle.cat_sim_lookup,
-            bestsellers_lookup=lookup_bundle.bestsellers_lookup,
-            excluded_30m=excluded_30m,
-            excluded_cart_wishlist=excluded_cart_wl,
-            excluded_90d_purchased=excluded_90d,
-            previous_rank_map=prev_ranks_map,
-            previous_version=prev_version,
-            carousel_size=int(self.config.get("carousel_size", CAROUSEL_SIZE)),
+            lookups=CarouselLookupTables(
+                p2p_candidates=p2p_candidates,
+                subcat_sim_lookup=lookup_bundle.subcat_sim_lookup,
+                cat_sim_lookup=lookup_bundle.cat_sim_lookup,
+                bestsellers_lookup=lookup_bundle.bestsellers_lookup,
+            ),
+            exclusions=CarouselExclusionSets(
+                excluded_30m=excluded_30m,
+                excluded_cart_wishlist=excluded_cart_wl,
+                excluded_90d_purchased=excluded_90d,
+            ),
+            snapshot=CarouselSnapshotContext(
+                previous_rank_map=prev_ranks_map,
+                previous_version=prev_version,
+                carousel_size=int(self.config.get("carousel_size", CAROUSEL_SIZE)),
+            ),
         )
         self._carousel_meta_state.update(
             (json.dumps({"version": carousel.carousel_version, "prev_ranks": carousel.next_rank_map}),)

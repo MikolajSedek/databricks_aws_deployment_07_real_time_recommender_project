@@ -118,13 +118,22 @@ All MLflow 3, LightGBM/XGBoost, Unity Catalog Feature Engineering, Lakebase, Zer
    - Tier 1 `Column -> Column` expression builders + Tier 2 `DataFrame -> DataFrame` step functions composed via `.transform()`.
    - Batch column projections via `.withColumns({...})`; never chain multiple `.withColumn()` calls or mutate DataFrames in `for` loops.
    - Explicit `.select()` schema contracts and `StructType` nullability definitions.
-   - **Function Length, Complexity & Decomposition Budgets (Mechanically Enforced)**:
-     - **Hard Ceilings**: Keep every function **$\le 70$ physical lines** (target **15–35 lines**; methods/properties **5–25 lines**), **$\le 50$ statements** (`PLR0915`), **McCabe cyclomatic complexity $< 10$** (`C901`, `max-complexity = 9`), **$\le 9$ branches** (`PLR0912`), **$\le 6$ returns** (`PLR0911`), **control-flow nesting depth $\le 3$** (`elif`-aware), and **loop nesting depth $\le 2$** (zero 3+ level nested loops). Keep modules cohesive and **$\le 250\text{--}300$ lines**.
-     - **Lean Signatures**: Avoid passing sprawling positional argument lists ($\ge 6$ required args); group cohesive parameters into frozen Pydantic dataclasses / config objects (`@dataclass(frozen=True)`).
+   - **Module Length, Function Size, Parameters & Complexity Budgets (Mechanically Enforced)**:
+     - **Python Module Length**:
+       - **Sweet spot**: **100–500 lines** — small enough to hold in your head at once and easy to navigate without excessive scrolling.
+       - **Warning threshold**: **1,000 lines** (matching Pylint's default `max-module-lines = 1000`). Crossing 1,000 lines usually indicates multiple unrelated responsibilities that should be split into a package or focused sibling modules.
+       - **When to ignore the limit (Cohesion beats line count)**: A cohesive 1,200-line module doing one well-defined job (e.g., a single parser or state machine) is better than six fragmented 200-line files that force jumping back and forth to follow the logic (as in Python's standard library). Split along genuine responsibility boundaries, never arbitrarily.
+     - **Python Function Parameters**:
+       - **Sweet spot**: **0–3 parameters** — easy to read, remember, and unit test.
+       - **Warning threshold**: **> 5 parameters** (flagged by Pylint `max-args` and Ruff `PLR0913` by default, `max-args = 5`).
+       - **How to fix too many parameters**:
+         1. **Group related data**: Bundle cohesive related arguments (e.g., `host`, `port`, `user`, `password`, or pipeline/connection/ranking options) into a frozen `@dataclass(frozen=True)` (preferring Pydantic dataclasses where validation helps) or `NamedTuple`.
+         2. **Use keyword-only arguments (`*`)**: When a function genuinely needs many optional settings (common in configuration, CLI, or data-science APIs), enforce keyword-only arguments with `*`.
+      - **Function Size & Complexity Hard Ceilings**: Target **15–35 lines** per function (methods/properties **5–25 lines**), **$\le 50$ statements** (`PLR0915`), **McCabe cyclomatic complexity $< 10$** (`C901`, `max-complexity = 9`), **cognitive complexity $\le 15$** (`complexipy`), **$\le 9$ branches** (`PLR0912`), **$\le 6$ returns** (`PLR0911`), and **$\le 5$ parameters** (`PLR0913`, sweet spot 0–3).
      - **Orchestrator + Named Phase Helpers**: Pipeline/workflow entrypoints must read top-to-bottom like a concise table of contents (20–35 lines), delegating each cohesive phase (DDL bootstrap, schema/data preparation, validation, I/O persistence, telemetry) to single-responsibility helper functions.
      - **Flatten Nesting & Branching**: Use fail-fast guard clauses and early `return`/`continue`/`raise` statements instead of deeply nested `if/else` pyramids; replace $> 3$-branch `if/elif` chains with declarative dispatch maps (`dict[str, Callable]`) or Spark `F.create_map`/`F.element_at`; extract inner loop bodies into atomic helpers, comprehensions, or generators.
      - **Pure Core, Thin I/O Shell (No Over-Fragmentation)**: Separate pure domain transformations from I/O, retries, and logging so helpers are independently unit-testable, without creating trivial 1–2 line single-use pass-through wrappers that obscure control flow.
-     - **Automated Pre-Commit & CI Gates**: Enforced via Ruff (`C901`, `PLR0911`, `PLR0912`, `PLR0915` in `pyproject.toml`) and `scripts/check_function_complexity.py` in `.pre-commit-config.yaml`.
+      - **Automated Pre-Commit & CI Gates**: Enforced via standard pre-commit hooks in `.pre-commit-config.yaml`: Ruff (`C901`, `PLR0911`, `PLR0912`, `PLR0913`, `PLR0915` in `pyproject.toml`), `complexipy` (`--max-complexity-allowed 15`), and Pylint `C0302` (`--disable=all --enable=too-many-lines --max-module-lines=1000`, opt-out via `# pylint: disable=too-many-lines` on line 1 for cohesive modules).
    - **Zero Magic Numbers and Strings**: Move all thresholds, weights, window lengths, status codes, rates, timeouts, and literals to function arguments with sensible default values or module-level documented constants accompanied by explanatory comments.
    - **Refactor Complex Logical Operations (Palantir Standards)**: Keep boolean expressions inside `.filter()` or `F.when()` to at most 3 expressions inline. Group complex conditions into descriptive, named boolean Column variables.
    - **Limit Chaining of Expressions & Isolate Contexts (Palantir Standards)**: Avoid chaining heterogeneous operations (`.select`, `.filter`, `.withColumns`, `.join`) in a single multi-line statement. Keep chains to at most 3–5 statements per logical concern; never use `\` for line breaks—wrap multiline expressions in parentheses.
@@ -174,7 +183,8 @@ uv run pytest -v -n 4 --dist=loadgroup --cov=src/python --cov-branch --cov-fail-
 
 # Static analysis, complexity, formatting, YAML, and security checks
 uv run ruff check src/python src/apps scripts tests
-uv run python scripts/check_function_complexity.py src/python src/apps scripts
+uv run complexipy --max-complexity-allowed 15 --failed src/python src/apps scripts
+uv run pylint --recursive=y --disable=all --enable=too-many-lines --max-module-lines=1000 --score=no src/python src/apps scripts
 uv run black --check --line-length=120 src/python src/apps scripts tests
 uv run mypy src/python tests scripts
 uv run bandit -c bandit.yaml -r src/python -ll -ii

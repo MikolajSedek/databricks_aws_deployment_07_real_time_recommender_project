@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,17 @@ class ShapExplainabilityResult:
     expected_value: float
     sample_size: int
     artifact_files: tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class _ShapArtifactBundle:
+    """Computed TreeSHAP attributions and sample metadata required to render explainability plots."""
+
+    summary_df: pd.DataFrame
+    shap_matrix: np.ndarray
+    sample_df: pd.DataFrame
+    expected_val: float
+    feature_cols: tuple[str, ...]
 
 
 def _compute_shap_matrix_and_expected(model: Any, sample_df: pd.DataFrame) -> tuple[np.ndarray, float]:
@@ -69,20 +81,14 @@ def _save_shap_beeswarm_plot(shap_matrix: np.ndarray, sample_df: pd.DataFrame, b
     plt.close("all")
 
 
-def _save_shap_waterfall_plot(
-    shap_matrix: np.ndarray,
-    sample_df: pd.DataFrame,
-    expected_val: float,
-    feature_cols: tuple[str, ...],
-    waterfall_path: Path,
-) -> None:
+def _save_shap_waterfall_plot(bundle: _ShapArtifactBundle, waterfall_path: Path) -> None:
     """Render and persist the SHAP waterfall breakdown for the highest-scoring candidate pair."""
-    top_idx = int(np.argmax(np.sum(shap_matrix, axis=1)))
+    top_idx = int(np.argmax(np.sum(bundle.shap_matrix, axis=1)))
     explanation = shap.Explanation(
-        values=shap_matrix[top_idx],
-        base_values=expected_val,
-        data=sample_df.iloc[top_idx].to_numpy(dtype=float),
-        feature_names=list(feature_cols),
+        values=bundle.shap_matrix[top_idx],
+        base_values=bundle.expected_val,
+        data=bundle.sample_df.iloc[top_idx].to_numpy(dtype=float),
+        feature_names=list(bundle.feature_cols),
     )
     plt.figure(figsize=(8, 5))
     shap.plots.waterfall(explanation, max_display=_WATERFALL_MAX_FEATURES, show=False)
@@ -91,14 +97,7 @@ def _save_shap_waterfall_plot(
     plt.close("all")
 
 
-def _render_and_log_shap_artifacts(
-    summary_df: pd.DataFrame,
-    shap_matrix: np.ndarray,
-    sample_df: pd.DataFrame,
-    expected_val: float,
-    feature_cols: tuple[str, ...],
-    artifact_subdir: str,
-) -> tuple[str, ...]:
+def _render_and_log_shap_artifacts(bundle: _ShapArtifactBundle, artifact_subdir: str) -> tuple[str, ...]:
     """Generate CSV summary plus bar, beeswarm, and waterfall plots and upload to active MLflow run."""
     with tempfile.TemporaryDirectory(prefix="shap_ranker_") as tmp_dir:
         out_dir = Path(tmp_dir)
@@ -107,10 +106,10 @@ def _render_and_log_shap_artifacts(
         beeswarm_path = out_dir / "shap_beeswarm.png"
         waterfall_path = out_dir / "shap_waterfall_top_pair.png"
 
-        summary_df.to_csv(csv_path, index=False)
-        _save_shap_bar_plot(summary_df, bar_path)
-        _save_shap_beeswarm_plot(shap_matrix, sample_df, beeswarm_path)
-        _save_shap_waterfall_plot(shap_matrix, sample_df, expected_val, feature_cols, waterfall_path)
+        bundle.summary_df.to_csv(csv_path, index=False)
+        _save_shap_bar_plot(bundle.summary_df, bar_path)
+        _save_shap_beeswarm_plot(bundle.shap_matrix, bundle.sample_df, beeswarm_path)
+        _save_shap_waterfall_plot(bundle, waterfall_path)
 
         logged_files = (csv_path.name, bar_path.name, beeswarm_path.name, waterfall_path.name)
         if mlflow.active_run() is not None:
@@ -151,9 +150,14 @@ def log_ranker_shap_explainability(
         .sort_values("mean_abs_shap", ascending=False)
         .reset_index(drop=True)
     )
-    logged_files = _render_and_log_shap_artifacts(
-        summary_df, shap_matrix, sample_df, expected_val, feature_cols, artifact_subdir
+    bundle = _ShapArtifactBundle(
+        summary_df=summary_df,
+        shap_matrix=shap_matrix,
+        sample_df=sample_df,
+        expected_val=expected_val,
+        feature_cols=feature_cols,
     )
+    logged_files = _render_and_log_shap_artifacts(bundle, artifact_subdir)
 
     top_feature = str(summary_df.iloc[0]["feature"]) if not summary_df.empty else "none"
     logger.info(

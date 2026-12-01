@@ -103,8 +103,8 @@ def test_warm_available_now_loop_refreshes_only_when_delta_version_advances(mock
 
     started_queries: list[Any] = []
 
-    def _fake_start(**kwargs: Any) -> Any:
-        _ = kwargs
+    def _fake_start(*args: Any, **kwargs: Any) -> Any:
+        _ = (args, kwargs)
         q = SimpleNamespace(
             runId=f"run-{len(started_queries) + 1}",
             isActive=False,
@@ -119,16 +119,18 @@ def test_warm_available_now_loop_refreshes_only_when_delta_version_advances(mock
     run_realtime_carousel_stream._run_warm_available_now_loop(
         spark=fake_spark,  # type: ignore[arg-type]
         config=RecommenderProjectConfig(catalog="data_engineering_dev"),
-        normalized_mode="native",
-        resolved_endpoint="recommender-oltp-dev.production.primary",
-        resolved_host=None,
-        lakebase_database="databricks_postgres",
-        sink_batch_size=500,
-        sink_batch_interval="100 milliseconds",
-        sync_recent_events_table=False,
-        checkpoint_subdir="realtime_carousel_v3_native",
-        trigger_seconds=2,
-        max_cycles=2,
+        options=run_realtime_carousel_stream.CarouselStreamOptions(
+            sink_mode="native",
+            lakebase_endpoint_ref="recommender-oltp-dev.production.primary",
+            lakebase_host=None,
+            lakebase_database="databricks_postgres",
+            sink_batch_size=500,
+            sink_batch_interval="100 milliseconds",
+            sync_recent_events_table=False,
+            checkpoint_subdir="realtime_carousel_v3_native",
+            trigger_seconds=2,
+            max_cycles=2,
+        ),
     )
     assert start_mock.call_count == 2
     fake_spark.conf.set.assert_called_once_with(run_realtime_carousel_stream.NO_DATA_MICROBATCHES_CONF_KEY, "false")

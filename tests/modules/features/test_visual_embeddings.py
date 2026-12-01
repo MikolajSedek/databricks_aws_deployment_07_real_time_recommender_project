@@ -16,12 +16,15 @@ from pytest_mock import MockerFixture
 from src.python.modules.features.visual_embeddings import (
     IMAGE_EMBEDDINGS_SCHEMA,
     VISUAL_SIMILARITY_SCHEMA,
+    AIGatewayEncoderConfig,
     DatabricksAIGatewayImageEncoder,
     DeterministicPillowImageEncoder,
+    ImageEncoderConfig,
     OpenClipImageEncoder,
     ProductImageRecord,
     SiglipImageEncoder,
     VisualEmbeddingRecord,
+    VisualNeighborConfig,
     build_image_embeddings_df,
     build_visual_similarity_df,
     compute_image_sha256,
@@ -204,11 +207,17 @@ def test_l2_normalize_embeddings_handles_zero_empty_and_invalid_shape() -> None:
         l2_normalize_embeddings(np.array([1.0, 2.0, 3.0], dtype=np.float32))
 
 
+@pytest.mark.parametrize(
+    ("max_workers",),
+    [(1,), (4,)],
+    ids=["sequential", "multithreaded"],
+)
 def test_identify_stale_product_images_partitions_new_changed_cached_and_svg(
     sample_product_image_dir: dict[str, Path],
     sample_product_rows: list[dict[str, str]],
+    max_workers: int,
 ) -> None:
-    """Verify SHA-256 incremental cache partitioning distinguishes unchanged, modified, new, and SVG SKUs."""
+    """Verify SHA-256 incremental partitioning preserves order across sequential and multithreaded runs."""
     root = sample_product_image_dir["root"]
     red_a_hash = compute_image_sha256(sample_product_image_dir["PRD-001"])
 
@@ -221,9 +230,11 @@ def test_identify_stale_product_images_partitions_new_changed_cached_and_svg(
         product_rows=sample_product_rows,
         existing_hashes=existing_hashes,
         volume_root_override=root,
+        max_workers=max_workers,
     )
     assert unchanged_ids == {"PRD-001"}
     assert [r.product_id for r in stale_records] == ["PRD-002", "PRD-003"]
+    assert identify_stale_product_images([], existing_hashes, volume_root_override=root) == ([], set())
 
 
 def test_deterministic_pillow_encoder_produces_unit_vectors_and_semantic_color_similarity(
@@ -265,7 +276,7 @@ def test_create_image_encoder_factory(
     expected_cls: type[Any],
 ) -> None:
     """Verify create_image_encoder instantiates every supported backend class with pinned revision."""
-    encoder = create_image_encoder(backend=backend, endpoint_name=endpoint_name)
+    encoder = create_image_encoder(ImageEncoderConfig(backend=backend, endpoint_name=endpoint_name))
     assert isinstance(encoder, expected_cls)
     if isinstance(encoder, SiglipImageEncoder):
         assert encoder.revision == VISUAL_EMBEDDING_DEFAULT_REVISION
@@ -286,7 +297,7 @@ def test_create_image_encoder_validation_errors(
 ) -> None:
     """Verify create_image_encoder fails fast on invalid backend configuration."""
     with pytest.raises(ValueError, match=error_match):
-        create_image_encoder(backend=backend, endpoint_name=endpoint_name)
+        create_image_encoder(ImageEncoderConfig(backend=backend, endpoint_name=endpoint_name))
 
 
 @pytest.mark.parametrize(
@@ -342,7 +353,7 @@ def test_siglip_encoder_loads_pinned_revision_and_handles_all_transformers_retur
         raise ImportError(name)
 
     mocker.patch(
-        "src.python.modules.features.visual_embeddings.importlib.import_module",
+        "src.python.modules.features.visual_encoders.importlib.import_module",
         side_effect=_import_side_effect,
     )
 
@@ -386,7 +397,7 @@ def test_siglip_encoder_detects_local_volume_directory_and_enforces_local_files_
     fake_transformers.AutoModel.from_pretrained.return_value = fake_model
 
     mocker.patch(
-        "src.python.modules.features.visual_embeddings.importlib.import_module",
+        "src.python.modules.features.visual_encoders.importlib.import_module",
         side_effect=lambda name: fake_torch if name == "torch" else fake_transformers,
     )
 
@@ -416,7 +427,7 @@ def test_open_clip_encoder_loads_and_normalizes_embeddings(
     fake_open_clip.create_model_and_transforms.return_value = (fake_model, None, lambda img: img)
 
     mocker.patch(
-        "src.python.modules.features.visual_embeddings.importlib.import_module",
+        "src.python.modules.features.visual_encoders.importlib.import_module",
         side_effect=lambda name: fake_torch if name == "torch" else fake_open_clip,
     )
 
@@ -487,10 +498,12 @@ def test_databricks_ai_gateway_encoder_retries_transient_errors_and_preserves_co
     encoder = DatabricksAIGatewayImageEncoder(
         endpoint_name="bedrock-titan-multimodal",
         workspace_client=mock_client,
-        max_retries=2,
-        base_backoff_seconds=0.01,
-        max_concurrency=3,
-        sleep_fn=sleep_spy,
+        config=AIGatewayEncoderConfig(
+            max_retries=2,
+            base_backoff_seconds=0.01,
+            max_concurrency=3,
+            sleep_fn=sleep_spy,
+        ),
     )
     paths = [
         sample_product_image_dir["PRD-001"],
@@ -515,9 +528,7 @@ def test_databricks_ai_gateway_encoder_fails_fast_on_non_transient_and_unsupport
     encoder = DatabricksAIGatewayImageEncoder(
         endpoint_name="bedrock-titan-multimodal",
         workspace_client=mock_client,
-        max_retries=3,
-        max_concurrency=1,
-        sleep_fn=sleep_spy,
+        config=AIGatewayEncoderConfig(max_retries=3, max_concurrency=1, sleep_fn=sleep_spy),
     )
     with pytest.raises(RuntimeError, match="400 Bad Request"):
         encoder.encode_images([sample_product_image_dir["PRD-001"]])
@@ -549,9 +560,7 @@ def test_compute_visual_neighbors_numpy_adaptive_paths(
     pairs = compute_visual_neighbors(
         product_ids=product_ids,
         embeddings=matrix,
-        top_k=2,
-        ann_threshold=ann_threshold,
-        prefer_faiss=False,
+        config=VisualNeighborConfig(top_k=2, ann_threshold=ann_threshold, prefer_faiss=False),
     )
     assert len(pairs) == 4 * 2
     assert all(p.retrieval_engine == expected_engine for p in pairs)
@@ -568,9 +577,18 @@ def test_compute_visual_neighbors_numpy_adaptive_paths(
 
 def test_compute_visual_neighbors_handles_small_and_mismatched_inputs() -> None:
     """Verify <2 items returns empty list and row-count mismatch raises ValueError."""
-    assert compute_visual_neighbors(["PRD-001"], np.array([[1.0, 0.0]], dtype=np.float32), top_k=5) == []
+    assert (
+        compute_visual_neighbors(
+            ["PRD-001"], np.array([[1.0, 0.0]], dtype=np.float32), config=VisualNeighborConfig(top_k=5)
+        )
+        == []
+    )
     with pytest.raises(ValueError, match="Mismatch between product_ids"):
-        compute_visual_neighbors(["PRD-001", "PRD-002"], np.array([[1.0, 0.0]], dtype=np.float32), top_k=1)
+        compute_visual_neighbors(
+            ["PRD-001", "PRD-002"],
+            np.array([[1.0, 0.0]], dtype=np.float32),
+            config=VisualNeighborConfig(top_k=1),
+        )
 
 
 @pytest.mark.parametrize(
@@ -596,9 +614,7 @@ def test_compute_visual_neighbors_mocked_faiss_adaptive_selection(
     pairs = compute_visual_neighbors(
         product_ids=product_ids,
         embeddings=matrix,
-        top_k=2,
-        ann_threshold=ann_threshold,
-        prefer_faiss=True,
+        config=VisualNeighborConfig(top_k=2, ann_threshold=ann_threshold, prefer_faiss=True),
     )
     assert len(pairs) == 8
     assert all(p.retrieval_engine == expected_engine for p in pairs)
@@ -618,23 +634,17 @@ def test_compute_visual_neighbors_real_faiss_matches_numpy_exact(
     numpy_pairs = compute_visual_neighbors(
         product_ids=product_ids,
         embeddings=matrix,
-        top_k=5,
-        ann_threshold=50_000,
-        prefer_faiss=False,
+        config=VisualNeighborConfig(top_k=5, ann_threshold=50_000, prefer_faiss=False),
     )
     faiss_exact_pairs = compute_visual_neighbors(
         product_ids=product_ids,
         embeddings=matrix,
-        top_k=5,
-        ann_threshold=50_000,
-        prefer_faiss=True,
+        config=VisualNeighborConfig(top_k=5, ann_threshold=50_000, prefer_faiss=True),
     )
     faiss_hnsw_pairs = compute_visual_neighbors(
         product_ids=product_ids,
         embeddings=matrix,
-        top_k=5,
-        ann_threshold=16,
-        prefer_faiss=True,
+        config=VisualNeighborConfig(top_k=5, ann_threshold=16, prefer_faiss=True),
     )
 
     assert all(p.retrieval_engine == "faiss_flat_ip" for p in faiss_exact_pairs)

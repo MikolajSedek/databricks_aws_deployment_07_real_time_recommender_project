@@ -10,6 +10,7 @@ from PIL import Image, ImageDraw
 
 from src.python.modules.ingestion.catalog_generator import export_catalog_manifest_and_prompts
 from src.python.modules.ingestion.image_grid_slicer import (
+    GridSliceConfig,
     process_catalog_grids_and_fallbacks,
     slice_grid_image_to_webp,
 )
@@ -52,8 +53,7 @@ def test_slice_grid_image_to_webp_produces_nine_256px_thumbnails(
         grid_image_path=synthetic_3x3_grid_png,
         product_ids=sku_ids,
         output_dir=out_dir,
-        tile_size=256,
-        inset_margin_ratio=0.03,
+        config=GridSliceConfig(tile_size=256, inset_margin_ratio=0.03),
     )
     assert len(written) == 9
     for path in written:
@@ -69,11 +69,17 @@ def test_slice_grid_image_rejects_invalid_tile_count(synthetic_3x3_grid_png: Pat
         slice_grid_image_to_webp(synthetic_3x3_grid_png, ["PRD-001", "PRD-002"], tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("max_workers",),
+    [(1,), (2,)],
+    ids=["sequential", "multithreaded"],
+)
 def test_process_catalog_grids_slices_present_sheet_and_generates_fallbacks(
     synthetic_3x3_grid_png: Path,
     tmp_path: Path,
+    max_workers: int,
 ) -> None:
-    """Verify mixed mode slices available PNG sheets and renders WebP/SVG studio cards for missing ones."""
+    """Verify mixed mode slices available PNG sheets and renders WebP/SVG studio cards in single/multi-threaded runs."""
     manifest_path = tmp_path / "manifest.json"
     prompts_path = tmp_path / "prompts.md"
     export_catalog_manifest_and_prompts(manifest_path, prompts_path)
@@ -89,10 +95,42 @@ def test_process_catalog_grids_slices_present_sheet_and_generates_fallbacks(
     raw_dir.mkdir()
     (raw_dir / f"{data['grids'][0]['grid_sheet_name']}.png").write_bytes(synthetic_3x3_grid_png.read_bytes())
 
-    out_dir = tmp_path / "sliced"
-    summary = process_catalog_grids_and_fallbacks(manifest_path, raw_dir, out_dir)
+    out_dir = tmp_path / f"sliced_{max_workers}"
+    summary = process_catalog_grids_and_fallbacks(
+        manifest_path,
+        raw_dir,
+        out_dir,
+        config=GridSliceConfig(max_workers=max_workers),
+    )
     assert summary.grids_sliced == 1
     assert summary.webp_from_grids == 9
     assert summary.webp_fallback_cards == 9
     assert summary.svg_fallback_cards == 9
     assert summary.total_products == 18
+    assert len(list(out_dir.glob("*.webp"))) == 18
+    assert len(list(out_dir.glob("*.svg"))) == 9
+
+
+def test_process_catalog_grids_propagates_worker_errors(tmp_path: Path) -> None:
+    """Verify corrupt grid decoding failures in worker threads propagate cleanly to the caller."""
+    manifest_path = tmp_path / "manifest.json"
+    prompts_path = tmp_path / "prompts.md"
+    export_catalog_manifest_and_prompts(manifest_path, prompts_path)
+
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["grids"] = data["grids"][:2]
+    kept_ids = {pid for g in data["grids"] for pid in g["product_ids"]}
+    data["products"] = [p for p in data["products"] if p["product_id"] in kept_ids]
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+
+    raw_dir = tmp_path / "raw_grids"
+    raw_dir.mkdir()
+    (raw_dir / f"{data['grids'][0]['grid_sheet_name']}.png").write_bytes(b"not-a-valid-png")
+
+    with pytest.raises(OSError):
+        process_catalog_grids_and_fallbacks(
+            manifest_path,
+            raw_dir,
+            tmp_path / "out_err",
+            config=GridSliceConfig(max_workers=2),
+        )

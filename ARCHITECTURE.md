@@ -602,7 +602,7 @@ Access to the Databricks App is **strictly private to authenticated Databricks w
 GitHub Actions automation lives in [`.github/workflows/`](.github/workflows/README.md) and targets **strictly the `dev` environment**:
 
 1. **Stage 1 — Pre-Commit, Static Analysis, Complexity & Secret Scanning ([`dpl-01-precommit.yml`](.github/workflows/dpl-01-precommit.yml))**:
-   - Executes `ruff check`, `ruff format --check`, `mypy` strict type checking, `bandit`, `detect-secrets` against `.secrets.baseline`, and `scripts/check_function_complexity.py` (enforcing AST function length $\le 70$ lines and cyclomatic complexity $< 10$).
+   - Executes `ruff check` (`C901` CC $< 10$, `PLR0911`–`PLR0915` $\le 5$ args / $\le 50$ statements), `complexipy` (cognitive complexity $\le 15$), Pylint `C0302` ($\le 1,000$ module lines), `black`, `mypy` strict type checking, `bandit`, and `detect-secrets` against `.secrets.baseline`.
 2. **Stage 2 — Parallel PySpark, MLflow, Streaming & WebUI Test Suite ([`dpl-02-test.yml`](.github/workflows/dpl-02-test.yml))**:
    - Provisions Eclipse Temurin **JDK 17** and executes `uv run pytest -v -n 4 --dist=loadgroup` across the 1:1 mirrored `tests/` suite with $\ge 85\%$ branch coverage enforcement.
 3. **Stage 3 — Bundle Validation (`dry_run`) & Gated `dev` Deployment ([`dpl-03-deploy.yml`](.github/workflows/dpl-03-deploy.yml), orchestrated by [`deploy-dev.yml`](.github/workflows/deploy-dev.yml))**:
@@ -654,7 +654,6 @@ GitHub Actions automation lives in [`.github/workflows/`](.github/workflows/READ
 │   ├── 01_unity_catalog_ddls_and_grants.sql     # Reference Unity Catalog schemas, Delta tables, Volumes & least-privilege GRANTs
 │   └── 02_lakebase_postgres_ddls_and_grants.sql # Reference Lakebase Postgres 17 serving tables, indexes & PUBLIC read GRANTs
 ├── scripts/
-│   ├── check_function_complexity.py             # AST complexity/length guard (<=70 lines, CC < 10)
 │   ├── generate_catalog_prompts.py              # Generates catalog_manifest.json + 40 property-enriched Gemini 3x3 prompts
 │   ├── precompute_local_siglip_embeddings.py    # Local/Colab helper to precompute 768-D SigLIP embeddings CSV
 │   ├── provision_zerobus_secret_scope.py        # Idempotent Databricks SDK Secret Scope + OAuth ACL provisioner

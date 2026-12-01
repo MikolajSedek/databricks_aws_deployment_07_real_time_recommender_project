@@ -8,7 +8,11 @@ from typing import Any
 import pytest
 
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog, generate_user_personas
-from src.python.modules.ingestion.event_simulator import iterate_live_session_events, simulate_historical_events
+from src.python.modules.ingestion.event_simulator import (
+    HistoricalSimulationConfig,
+    iterate_live_session_events,
+    simulate_historical_events,
+)
 from src.python.modules.utils.config import EVENT_POINTS
 
 
@@ -28,10 +32,12 @@ def test_simulate_historical_events_respects_personas_and_90d_purchase_seed(
         users=users,
         products=products,
         reference_time=ref_time,
-        lookback_days=30,
-        purchase_seed_days=90,
-        sessions_per_user=6,
-        seed=42,
+        config=HistoricalSimulationConfig(
+            lookback_days=30,
+            purchase_seed_days=90,
+            sessions_per_user=6,
+            seed=42,
+        ),
     )
     assert len(events) > 500
     assert all(e["event_type"] in EVENT_POINTS for e in events)
