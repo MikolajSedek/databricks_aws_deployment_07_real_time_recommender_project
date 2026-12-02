@@ -19,7 +19,11 @@ import os
 from pyspark.sql import SparkSession
 
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog, generate_user_personas
-from src.python.modules.ingestion.zerobus_producer import stream_live_ecommerce_traffic
+from src.python.modules.ingestion.zerobus_producer import (
+    ZerobusClientOptions,
+    ZerobusTrafficOptions,
+    stream_live_ecommerce_traffic,
+)
 from src.python.modules.utils.config import RecommenderProjectConfig
 
 
@@ -53,10 +57,12 @@ stats = stream_live_ecommerce_traffic(
     users=users,
     products=products,
     target_table_fqn=config.raw_events_fqn,
-    events_per_second=events_per_second,
-    duration_seconds=duration_seconds,
-    mode=mode,
-    spark=spark,
+    options=ZerobusTrafficOptions(
+        events_per_second=events_per_second,
+        duration_seconds=duration_seconds,
+        mode=mode,
+        client=ZerobusClientOptions(spark=spark),
+    ),
 )
 print(
     f"Live traffic session finished: mode={stats.mode}, enqueued={stats.enqueued_count}, "

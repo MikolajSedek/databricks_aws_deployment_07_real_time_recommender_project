@@ -134,18 +134,20 @@ def test_run_train_similarity_and_ranker_wires_visual_sim_and_telemetry(
     outcome = train_similarity_and_ranker.run_train_similarity_and_ranker(
         spark=fake_spark,
         config=config,
-        n_trials=2,
-        spark_parallelism=1,
-        lakebase_host=lakebase_host,
-        lakebase_database="databricks_postgres",
-        reference_time=datetime(2026, 11, 25, 12, 0, 0, tzinfo=UTC),
+        options=train_similarity_and_ranker.TrainRankerPipelineOptions(
+            n_trials=2,
+            spark_parallelism=1,
+            lakebase_host=lakebase_host,
+            lakebase_database="databricks_postgres",
+            reference_time=datetime(2026, 11, 25, 12, 0, 0, tzinfo=UTC),
+        ),
     )
 
     assert outcome is mock_ranker_outcome
     read_opt_spy.assert_called_once_with(fake_spark, config.visual_similarity_fqn)
     assert folds_spy.call_args.kwargs["visual_sim_df"] is visual_sim_df
-    assert candidates_spy.call_args.kwargs["visual_sim_df"] is visual_sim_df
-    assert exp_spy.call_args.kwargs["visual_pairs_available"] == expected_visual_pairs
+    assert candidates_spy.call_args.kwargs["aux_tables"].visual_sim_df is visual_sim_df
+    assert exp_spy.call_args.kwargs["options"].visual_pairs_available == expected_visual_pairs
 
     assert saved_tables == [
         config.table_fqn(config.feature_schema, config.bestsellers_table),

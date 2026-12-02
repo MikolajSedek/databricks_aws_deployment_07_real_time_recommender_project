@@ -14,8 +14,32 @@ from loguru import logger
 DEFAULT_LAKEBASE_PROJECT_ID: str = "recommender-oltp-dev"
 DEFAULT_LAKEBASE_BRANCH_ID: str = "production"
 DEFAULT_LAKEBASE_ENDPOINT_ID: str = "primary"
+DEFAULT_LAKEBASE_DEPLOY_ROLE_ID: str = "deploy-service-principal"
 DEFAULT_LAKEBASE_SSLMODE: str = "require"
 _POSTGRES_CREDENTIALS_API_PATH: str = "/api/2.0/postgres/credentials"
+_POSTGRES_API_PREFIX: str = "/api/2.0/postgres"
+_LAKEBASE_SP_AUTH_METHOD: str = "LAKEBASE_OAUTH_V1"
+_LAKEBASE_SP_IDENTITY_TYPE: str = "SERVICE_PRINCIPAL"
+_LAKEBASE_SUPERUSER_ROLE: str = "DATABRICKS_SUPERUSER"
+_OPERATION_POLL_INTERVAL_SECONDS: float = 0.5
+_OPERATION_WAIT_TIMEOUT_SECONDS: float = 30.0
+
+
+@dataclass(frozen=True)
+class LakebaseRoleSpec:
+    """Target Lakebase branch and Service Principal Postgres role attributes."""
+
+    project_id: str
+    service_principal_id: str
+    branch_id: str = DEFAULT_LAKEBASE_BRANCH_ID
+    role_id: str = DEFAULT_LAKEBASE_DEPLOY_ROLE_ID
+
+
+def _get_field(obj: Any, key: str) -> Any:
+    """Read a field from either an SDK dataclass/object or a plain REST JSON dict."""
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
 
 
 def _default_databricks_bearer_fetcher() -> str:
@@ -72,9 +96,8 @@ def _resolve_optional_endpoint_resource_name(
     endpoint_id: str | None = None,
 ) -> str:
     """Resolve an optional Lakebase endpoint resource path without triggering remote API discovery."""
-    explicit_or_env = (
-        _resolve_env_value(endpoint_resource_name, "LAKEBASE_ENDPOINT_PATH")
-        or _resolve_env_value(None, "LAKEBASE_ENDPOINT_REF")
+    explicit_or_env = _resolve_env_value(endpoint_resource_name, "LAKEBASE_ENDPOINT_PATH") or _resolve_env_value(
+        None, "LAKEBASE_ENDPOINT_REF"
     )
     if explicit_or_env:
         return _format_endpoint_resource_name(explicit_or_env)
@@ -130,26 +153,183 @@ def resolve_lakebase_db_user(db_user: str | None = None) -> str:
         logger.debug("Resolved Lakebase Postgres identity via WorkspaceClient: '{}'", sdk_user)
         return sdk_user
 
-    raise ValueError(
-        "Lakebase Postgres database identity is required via db_user, PGUSER, or DATABRICKS_CLIENT_ID."
-    )
+    raise ValueError("Lakebase Postgres database identity is required via db_user, PGUSER, or DATABRICKS_CLIENT_ID.")
 
 
 def _list_lakebase_endpoints(project_id: str, branch_id: str) -> list[Any]:
-    """Query Lakebase Autoscaling endpoints for a project/branch via Databricks SDK."""
+    """Query Lakebase Autoscaling endpoints for a project/branch via Databricks SDK or REST API."""
     from databricks.sdk import WorkspaceClient
 
     client = WorkspaceClient()
     parent = f"projects/{project_id}/branches/{branch_id}"
-    return list(client.postgres.list_endpoints(parent=parent))
+    postgres_api = getattr(client, "postgres", None)
+    if postgres_api is not None and hasattr(postgres_api, "list_endpoints"):
+        return list(postgres_api.list_endpoints(parent=parent))
+
+    response = client.api_client.do("GET", f"{_POSTGRES_API_PREFIX}/{parent}/endpoints")
+    if isinstance(response, dict):
+        return list(response.get("endpoints", []) or [])
+    return []
+
+
+def _list_lakebase_roles(client: Any, parent: str) -> list[Any]:
+    """List existing Lakebase Postgres roles for a branch via Databricks SDK or REST API."""
+    postgres_api = getattr(client, "postgres", None)
+    if postgres_api is not None and hasattr(postgres_api, "list_roles"):
+        return list(postgres_api.list_roles(parent=parent))
+
+    response = client.api_client.do("GET", f"{_POSTGRES_API_PREFIX}/{parent}/roles")
+    if isinstance(response, dict):
+        return list(response.get("roles", []) or [])
+    return []
+
+
+def _extract_postgres_role_name(role_obj: Any) -> str:
+    """Extract the underlying Postgres role identity from an SDK or REST Role payload."""
+    status_role = _get_field(_get_field(role_obj, "status"), "postgres_role")
+    if status_role:
+        return str(status_role).strip()
+    spec_role = _get_field(_get_field(role_obj, "spec"), "postgres_role")
+    return str(spec_role or "").strip()
+
+
+def _wait_for_lakebase_operation(client: Any, response: Any) -> None:
+    """Poll a long-running Lakebase REST operation until completion when `done` is initially false."""
+    if not isinstance(response, dict) or response.get("done", True):
+        return
+    op_name = str(response.get("name") or "").strip().lstrip("/")
+    if not op_name:
+        return
+    deadline = time.monotonic() + _OPERATION_WAIT_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        status = client.api_client.do("GET", f"{_POSTGRES_API_PREFIX}/{op_name}")
+        if isinstance(status, dict) and status.get("done"):
+            err = status.get("error")
+            if err:
+                raise RuntimeError(f"Lakebase operation '{op_name}' failed: {err}")
+            return
+        time.sleep(_OPERATION_POLL_INTERVAL_SECONDS)
+    raise TimeoutError(f"Timed out waiting for Lakebase operation '{op_name}' to complete.")
+
+
+def _create_lakebase_sp_role(client: Any, parent: str, spec: LakebaseRoleSpec) -> None:
+    """Create a Service Principal Lakebase OAuth superuser role via Databricks SDK or REST API."""
+    postgres_api = getattr(client, "postgres", None)
+    if postgres_api is not None and hasattr(postgres_api, "create_role"):
+        from databricks.sdk.service import postgres as pg_service
+
+        role_payload = pg_service.Role(
+            spec=pg_service.RoleRoleSpec(
+                identity_type=pg_service.RoleIdentityType.SERVICE_PRINCIPAL,
+                postgres_role=spec.service_principal_id,
+                auth_method=pg_service.RoleAuthMethod.LAKEBASE_OAUTH_V1,
+                membership_roles=[pg_service.RoleMembershipRole.DATABRICKS_SUPERUSER],
+            )
+        )
+        operation = postgres_api.create_role(
+            parent=parent,
+            role=role_payload,
+            role_id=spec.role_id,
+            replace_existing=True,
+        )
+        wait_fn = getattr(operation, "wait", None)
+        if callable(wait_fn):
+            wait_fn()
+        return
+
+    response = client.api_client.do(
+        "POST",
+        f"{_POSTGRES_API_PREFIX}/{parent}/roles",
+        query={"role_id": spec.role_id, "replace_existing": True},
+        body={
+            "spec": {
+                "identity_type": _LAKEBASE_SP_IDENTITY_TYPE,
+                "postgres_role": spec.service_principal_id,
+                "auth_method": _LAKEBASE_SP_AUTH_METHOD,
+                "membership_roles": [_LAKEBASE_SUPERUSER_ROLE],
+            }
+        },
+    )
+    _wait_for_lakebase_operation(client, response)
+
+
+def ensure_lakebase_service_principal_role(
+    spec: LakebaseRoleSpec,
+    *,
+    client: Any | None = None,
+) -> bool:
+    """Idempotently ensure a Service Principal has a Lakebase OAuth Postgres role on the target branch."""
+    project_id = spec.project_id.strip()
+    sp_id = spec.service_principal_id.strip()
+    branch_id = spec.branch_id.strip() or DEFAULT_LAKEBASE_BRANCH_ID
+    if not project_id or not sp_id:
+        return False
+
+    from databricks.sdk import WorkspaceClient
+
+    ws_client = client if client is not None else WorkspaceClient()
+    parent = f"projects/{project_id}/branches/{branch_id}"
+    try:
+        existing_roles = _list_lakebase_roles(ws_client, parent)
+        if any(_extract_postgres_role_name(role) == sp_id for role in existing_roles):
+            logger.debug("Lakebase Postgres role for Service Principal '{}' already exists on '{}'.", sp_id, parent)
+            return False
+        _create_lakebase_sp_role(ws_client, parent, spec)
+    except Exception as exc:  # noqa: BLE001
+        if "already exists" in str(exc).lower():
+            logger.debug("Lakebase Postgres role '{}' already exists on '{}'.", sp_id, parent)
+        else:
+            logger.warning(
+                "Unable to ensure Lakebase Postgres role for '{}' on '{}' (run `databricks postgres create-role`): {}",
+                sp_id,
+                parent,
+                exc,
+            )
+        return False
+
+    logger.info(
+        "Created Lakebase Postgres Service Principal role '{}' (role_id='{}') on '{}'.",
+        sp_id,
+        spec.role_id,
+        parent,
+    )
+    return True
+
+
+def ensure_active_sp_lakebase_role(
+    project_id: str | None,
+    *,
+    branch_id: str = DEFAULT_LAKEBASE_BRANCH_ID,
+    role_id: str = DEFAULT_LAKEBASE_DEPLOY_ROLE_ID,
+    client: Any | None = None,
+) -> bool:
+    """Idempotently ensure the active Databricks Service Principal has a Lakebase Postgres role."""
+    cleaned_project = (project_id or "").strip()
+    if not cleaned_project:
+        return False
+    try:
+        db_user = resolve_lakebase_db_user()
+    except ValueError:
+        return False
+    if "@" in db_user:
+        return False
+    return ensure_lakebase_service_principal_role(
+        LakebaseRoleSpec(
+            project_id=cleaned_project,
+            branch_id=branch_id,
+            service_principal_id=db_user,
+            role_id=role_id,
+        ),
+        client=client,
+    )
 
 
 def _extract_endpoint_ref_from_resource(ep: Any, project_id: str, branch_id: str) -> str:
-    """Extract normalized `<project>.<branch>.<endpoint>` reference from one SDK endpoint object."""
-    ep_name = str(getattr(ep, "name", "") or "").strip()
+    """Extract normalized `<project>.<branch>.<endpoint>` reference from one SDK or REST endpoint object."""
+    ep_name = str(_get_field(ep, "name") or "").strip()
     if ep_name.startswith("projects/"):
         return _normalize_lakebase_endpoint_ref(ep_name)
-    ep_uid = str(getattr(ep, "uid", "") or "").strip()
+    ep_uid = str(_get_field(ep, "uid") or "").strip()
     return f"{project_id}.{branch_id}.{ep_uid}" if ep_uid else ""
 
 
@@ -170,8 +350,8 @@ def _discover_lakebase_host(project_id: str, branch_id: str) -> str:
     """Auto-discover the first Lakebase Postgres hostname via Databricks WorkspaceClient."""
     try:
         for ep in _list_lakebase_endpoints(project_id, branch_id):
-            hosts = getattr(getattr(ep, "status", None), "hosts", None)
-            discovered = str(getattr(hosts, "host", "") or "").strip()
+            hosts = _get_field(_get_field(ep, "status"), "hosts")
+            discovered = str(_get_field(hosts, "host") or "").strip()
             if discovered:
                 logger.info("Auto-discovered Lakebase Postgres host from WorkspaceClient: '{}'", discovered)
                 return discovered

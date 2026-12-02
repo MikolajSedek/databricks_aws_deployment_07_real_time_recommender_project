@@ -17,9 +17,9 @@ variables:
   experiment_root:
     description: "Workspace directory isolating MLflow 3 experiments per bundle target"
     default: "/Shared/realtime_recommender/${bundle.target}"
-  performance_target:
-    description: "Serverless Jobs performance mode (STANDARD for cost efficiency; PERFORMANCE_OPTIMIZED for lowest latency)"
-    default: "STANDARD"
+  classic_spark_version:
+    description: "Databricks Runtime LTS version for AWS Fleet classic job clusters (18 LTS required for native Lakebase streaming sink)"
+    default: "18.x-scala2.13"
   streaming_pause_status:
     description: "Continuous streaming job pause status (PAUSED in dev to scale to zero when idle; UNPAUSED in staging/prod)"
     default: "UNPAUSED"
@@ -47,6 +47,9 @@ variables:
   zerobus_server_endpoint:
     description: "Databricks Zerobus Ingest gRPC endpoint URL (https://<workspace-id>.zerobus.<region>.cloud.databricks.com)"
     default: ""
+  zerobus_region:
+    description: "AWS region for Zerobus endpoint auto-discovery when zerobus_server_endpoint is empty (auto-discovered from metastore if empty)"
+    default: ""
   zerobus_secret_scope:
     description: "Databricks Secret Scope storing Service Principal OAuth credentials (client_id, client_secret) for Zerobus Ingest"
     default: "recommender-zerobus-${bundle.target}"
@@ -60,20 +63,32 @@ variables:
     description: "Events per logical Zerobus micro-batch"
     default: "5"
   traffic_producer_batch_delay_ms:
-    description: "Optional pacing delay in milliseconds between batches (0 for maximum Zerobus throughput)"
-    default: "0"
+    description: "Pacing delay in milliseconds between batches (5000 = 5s sleep per batch)"
+    default: "5000"
   traffic_producer_flush_every_batches:
-    description: "Durability flush cadence in batches over non-blocking Zerobus gRPC (aligned to 10,000-batch round)"
-    default: "10000"
+    description: "Durability flush cadence in batches over non-blocking Zerobus gRPC (1 = flush each 5s-paced batch)"
+    default: "1"
   traffic_producer_ingest_chunk_size:
     description: "Events coalesced per Zerobus ingest_records_offset wire call when batch_delay_ms=0"
     default: "500"
   small_ec2_node_type:
-    description: "Small AWS EC2 instance type with local NVMe disk for single-node batch jobs, Lakeflow SDP, and streaming driver"
-    default: "m5d.xlarge"
+    description: "Graviton AWS Fleet NVMe instance (4 vCPU, 16 GB RAM) for single-node batch, SDP, and drivers"
+    default: "mgd-fleet.xlarge"
+  traffic_ec2_node_type:
+    description: "General-purpose AWS Fleet NVMe instance (4 vCPU, 16 GB RAM) for Zerobus gRPC traffic producer"
+    default: "md-fleet.xlarge"
+  training_ec2_node_type:
+    description: "Graviton AWS Fleet NVMe worker (4 vCPU, 16 GB RAM) for distributed PySpark & Optuna HPO"
+    default: "mgd-fleet.xlarge"
   streaming_ec2_node_type:
-    description: "Memory-optimized small AWS NVMe EC2 worker (32GB RAM, 4 vCPU, 150GB NVMe) for RocksDB + PyArrow streaming"
-    default: "r6id.xlarge"
+    description: "Graviton AWS Fleet NVMe worker (8 vCPU, 32 GB RAM) for RocksDB + PyArrow stateful streaming"
+    default: "mgd-fleet.2xlarge"
+  batch_aws_availability:
+    description: "AWS EC2 purchasing option for non-driver batch training workers (driver stays ON_DEMAND via first_on_demand=1)"
+    default: "SPOT_WITH_FALLBACK"
+  streaming_aws_availability:
+    description: "AWS EC2 purchasing option for non-driver streaming workers (ON_DEMAND in staging/prod; SPOT_WITH_FALLBACK in dev)"
+    default: "ON_DEMAND"
   precomputed_embeddings_csv:
     description: "Workspace path to locally/Colab precomputed 1D SigLIP image embeddings CSV"
     default: "${workspace.file_path}/assets/product_image_embeddings.csv"
@@ -94,14 +109,14 @@ variables:
     default: ""
   # Databricks Service Principal Application ID used for automated headless bundle deployment, job run_as, and app governance.
   # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
-  # No top-level default is set so staging/prod deployments fail validation unless explicitly supplied per target or CI var.
+  # Must be supplied by the user via BUNDLE_VAR_deploy_service_principal_id or --var="deploy_service_principal_id=<uuid>".
   deploy_service_principal_id:
     description: "Service Principal Application ID with CAN_MANAGE and job run_as on deployed bundle resources"
   app_viewer_group:
     description: "Databricks workspace group granted CAN_USE on the workspace-private Dash WebUI (no public access)"
     default: "recommender_ops_users"
   trace_warehouse_id:
-    description: "Explicit Serverless SQL Warehouse ID for UC OpenTelemetry trace queries (supply per target)"
+    description: "Optional Serverless SQL Warehouse ID for UC OTel traces (auto-discovered at runtime when empty)"
     default: ""
 
 resources:
@@ -146,6 +161,9 @@ resources:
         - label: "default"
           node_type_id: "${var.small_ec2_node_type}"
           num_workers: 0
+          aws_attributes:
+            availability: "ON_DEMAND"
+            zone_id: "auto"
           spark_conf:
             spark.databricks.cluster.profile: "singleNode"
             spark.master: "local[*]"
@@ -169,15 +187,15 @@ resources:
     recommender_batch_bootstrap_and_train:
       name: "[${bundle.target}] Recommender Bootstrap, Visual Embeddings, Similarity & LGBMRanker Workflow"
       description: >-
-        Bootstraps 360-SKU catalog, studio Volume thumbnails & 30d/90d historical event backfill, runs Lakeflow
-        Silver SDP and precomputed-CSV / SHA-256 cached visual image embeddings (SigLIP + adaptive Exact/HNSW ANN)
-        in parallel, computes time-decayed similarities & bestsellers, trains MLflow 3 15-feature LGBMRanker with
-        Spark Optuna and TreeSHAP, promotes @Champion, and warm-seeds Lakebase Postgres (snapshots + online dims).
+        Bootstraps 360-SKU catalog, studio Volume thumbnails & 30d/90d historical event backfill on AWS Fleet
+        single-node compute (md-fleet.xlarge, Auto-AZ), runs Lakeflow Silver SDP and precomputed-CSV / SHA-256 cached
+        visual image embeddings (SigLIP + adaptive Exact/HNSW ANN) in parallel, computes time-decayed similarities &
+        bestsellers, trains MLflow 3 15-feature LGBMRanker with Spark Optuna and TreeSHAP on a multi-node AWS Fleet
+        cluster (md-fleet.xlarge, Auto-AZ), promotes @Champion, and warm-seeds Lakebase Postgres over port 5432.
       # Databricks Service Principal Application ID executing batch workflows headlessly.
       # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
       run_as:
         service_principal_name: "${var.deploy_service_principal_id}"
-      performance_target: "${var.performance_target}"
       timeout_seconds: 10800
       tags:
         project: "realtime_recommender"
@@ -190,24 +208,32 @@ resources:
           service_principal_name: "${var.deploy_service_principal_id}"
         - level: "CAN_VIEW"
           group_name: "${var.app_viewer_group}"
-      environments:
-        - environment_key: serverless_ml_env
-          spec:
-            client: "2"
-            dependencies:
-              - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
       job_clusters:
         - job_cluster_key: small_ec2_batch_cluster
           new_cluster:
-            spark_version: "16.4.x-scala2.12"
+            spark_version: "${var.classic_spark_version}"
             node_type_id: "${var.small_ec2_node_type}"
             num_workers: 0
             data_security_mode: "SINGLE_USER"
+            aws_attributes:
+              availability: "ON_DEMAND"
+              zone_id: "auto"
             spark_conf:
               spark.databricks.cluster.profile: "singleNode"
               spark.master: "local[*]"
             custom_tags:
               ResourceClass: "SingleNode"
+        - job_cluster_key: ml_ec2_training_cluster
+          new_cluster:
+            spark_version: "${var.classic_spark_version}"
+            driver_node_type_id: "${var.small_ec2_node_type}"
+            node_type_id: "${var.training_ec2_node_type}"
+            num_workers: 2
+            data_security_mode: "SINGLE_USER"
+            aws_attributes:
+              first_on_demand: 1
+              availability: "${var.batch_aws_availability}"
+              zone_id: "auto"
       tasks:
         - task_key: bootstrap_catalog_and_backfill
           description: "Provision UC schemas/tables, sync studio Volume thumbnails, grant Zerobus SP access, and backfill 30d + 90d events."
@@ -226,6 +252,10 @@ resources:
               - "${var.deploy_service_principal_id}"
               - "--sliced-thumbnails-dir"
               - "${workspace.file_path}/assets/sliced_thumbnails"
+              - "--lakebase-project-id"
+              - "${var.lakebase_project_id}"
+              - "--lakebase-branch-id"
+              - "${var.lakebase_branch_id}"
 
         - task_key: refresh_silver_sdp
           description: "Run Lakeflow Spark Declarative Pipeline for deduplicated Silver events, quarantine, and seed."
@@ -267,9 +297,11 @@ resources:
           depends_on:
             - task_key: refresh_silver_sdp
             - task_key: compute_visual_embeddings
-          environment_key: serverless_ml_env
+          job_cluster_key: small_ec2_batch_cluster
           timeout_seconds: 5400
           max_retries: 0
+          libraries:
+            - whl: "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
           python_wheel_task:
             package_name: databricks_realtime_recommender
             entry_point: train_similarity_and_ranker
@@ -290,8 +322,8 @@ resources:
     recommender_refresh_visual_embeddings:
       name: "[${bundle.target}] On-Demand Visual Image Embeddings & Similarity Refresh"
       description: >-
-        Lightweight small AWS EC2 single-node job that loads precomputed local/Colab 1D image embeddings CSV
-        (SHA-256 cached) and refreshes product_visual_similarity via adaptive Exact/HNSW retrieval.
+        Lightweight AWS Fleet single-node job (md-fleet.xlarge, Auto-AZ) that loads precomputed local/Colab 1D image
+        embeddings CSV (SHA-256 cached) and refreshes product_visual_similarity via adaptive Exact/HNSW retrieval.
       # Databricks Service Principal Application ID executing on-demand visual embedding refresh.
       # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
       run_as:
@@ -309,12 +341,15 @@ resources:
         - level: "CAN_VIEW"
           group_name: "${var.app_viewer_group}"
       job_clusters:
-        - job_cluster_key: small_ec2_visual_cluster
+        - job_cluster_key: small_ec2_batch_cluster
           new_cluster:
-            spark_version: "16.4.x-scala2.12"
+            spark_version: "${var.classic_spark_version}"
             node_type_id: "${var.small_ec2_node_type}"
             num_workers: 0
             data_security_mode: "SINGLE_USER"
+            aws_attributes:
+              availability: "ON_DEMAND"
+              zone_id: "auto"
             spark_conf:
               spark.databricks.cluster.profile: "singleNode"
               spark.master: "local[*]"
@@ -323,7 +358,7 @@ resources:
       tasks:
         - task_key: compute_visual_embeddings
           description: "Load precomputed 1D image vectors and compute top-K visual cosine similarity into Unity Catalog."
-          job_cluster_key: small_ec2_visual_cluster
+          job_cluster_key: small_ec2_batch_cluster
           timeout_seconds: 3600
           max_retries: 0
           libraries:
@@ -348,14 +383,14 @@ resources:
     recommender_traffic_producer:
       name: "[${bundle.target}] On-Demand Zerobus Live Traffic Producer (10M Batches / 10k Rounds)"
       description: >-
-        On-demand Serverless Standard job running repeated 10,000-batch Markov-chain rounds (1,000 rounds = 10,000,000
-        batches total) with 500-event wire chunk coalescing and 0ms sleep into Unity Catalog bronze.raw_user_events
-        via non-blocking Databricks Zerobus gRPC Ingest (OAuth credentials resolved via Databricks Secret Scope).
+        On-demand AWS Fleet single-node job (m-fleet.xlarge, Auto-AZ) running repeated 10,000-batch Markov-chain rounds
+        (1,000 rounds = 10,000,000 batches total) with a 5s sleep per batch (5000ms) and per-batch durable flush into Unity Catalog
+        bronze.raw_user_events via non-blocking Databricks Zerobus gRPC Ingest (OAuth credentials resolved via
+        Databricks Secret Scope).
       # Databricks Service Principal Application ID executing the on-demand Zerobus traffic producer.
       # NOTE: The client secret must NEVER be placed in code or config; stored strictly in Databricks Secret Scope.
       run_as:
         service_principal_name: "${var.deploy_service_principal_id}"
-      performance_target: "${var.performance_target}"
       timeout_seconds: 86400
       tags:
         project: "realtime_recommender"
@@ -368,18 +403,30 @@ resources:
           service_principal_name: "${var.deploy_service_principal_id}"
         - level: "CAN_VIEW"
           group_name: "${var.app_viewer_group}"
-      environments:
-        - environment_key: serverless_zerobus_env
-          spec:
-            client: "2"
-            dependencies:
-              - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
+      job_clusters:
+        - job_cluster_key: small_ec2_zerobus_cluster
+          new_cluster:
+            spark_version: "${var.classic_spark_version}"
+            node_type_id: "${var.traffic_ec2_node_type}"
+            num_workers: 0
+            enable_elastic_disk: true
+            data_security_mode: "SINGLE_USER"
+            aws_attributes:
+              availability: "ON_DEMAND"
+              zone_id: "auto"
+            spark_conf:
+              spark.databricks.cluster.profile: "singleNode"
+              spark.master: "local[*]"
+            custom_tags:
+              ResourceClass: "SingleNode"
       tasks:
         - task_key: publish_zerobus_traffic
           description: "Stream 10,000-batch Markov rounds up to 10,000,000 batches into bronze.raw_user_events via Zerobus gRPC."
-          environment_key: serverless_zerobus_env
+          job_cluster_key: small_ec2_zerobus_cluster
           timeout_seconds: 86400
           max_retries: 0
+          libraries:
+            - whl: "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
           python_wheel_task:
             package_name: databricks_realtime_recommender
             entry_point: run_zerobus_traffic_producer
@@ -390,6 +437,10 @@ resources:
               - "zerobus"
               - "--zerobus-endpoint"
               - "${var.zerobus_server_endpoint}"
+              - "--workspace-url"
+              - "${workspace.host}"
+              - "--zerobus-region"
+              - "${var.zerobus_region}"
               - "--secret-scope"
               - "${var.zerobus_secret_scope}"
               - "--num-batches"
@@ -408,14 +459,14 @@ resources:
     recommender_realtime_carousel_stream:
       name: "[${bundle.target}] Real-Time Stateful Recommender Stream (RocksDB -> Native Lakebase Sink)"
       description: >-
-        Continuous Serverless Structured Streaming transformWithStateInPandas job (Serverless Env v5 + RocksDB state
-        store + Trigger.AvailableNow()) writing to the native Databricks Lakebase Structured Streaming sink
-        (format='postgresql') with automatic Service Principal OAuth and transactional upserts.
+        Continuous Classic AWS Fleet Structured Streaming transformWithStateInPandas job (DBR 18 LTS + md-fleet.xlarge
+        driver + fixed rd-fleet.xlarge NVMe worker, Auto-AZ, RocksDB changelog checkpointing + Trigger.AvailableNow())
+        writing to the native Databricks Lakebase Structured Streaming sink (format='postgresql') over spoke VPC port
+        5432 with automatic Service Principal OAuth and transactional upserts.
       # Databricks Service Principal Application ID executing the continuous streaming job.
       # NOTE: The client secret must NEVER be placed in code or config; provide via DATABRICKS_CLIENT_SECRET environment variable.
       run_as:
         service_principal_name: "${var.deploy_service_principal_id}"
-      performance_target: "${var.performance_target}"
       continuous:
         pause_status: "${var.streaming_pause_status}"
         task_retry_mode: NEVER
@@ -435,16 +486,29 @@ resources:
           service_principal_name: "${var.deploy_service_principal_id}"
         - level: "CAN_VIEW"
           group_name: "${var.app_viewer_group}"
-      environments:
-        - environment_key: serverless_streaming_env
-          spec:
-            environment_version: "5"
-            dependencies:
-              - "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
+      job_clusters:
+        - job_cluster_key: streaming_ec2_cluster
+          new_cluster:
+            spark_version: "${var.classic_spark_version}"
+            driver_node_type_id: "${var.small_ec2_node_type}"
+            node_type_id: "${var.streaming_ec2_node_type}"
+            num_workers: 3
+            data_security_mode: "SINGLE_USER"
+            aws_attributes:
+              first_on_demand: 1
+              availability: "${var.streaming_aws_availability}"
+              zone_id: "auto"
+            spark_conf:
+              spark.sql.streaming.stateStore.providerClass: >-
+                org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
+              spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled: "true"
+              spark.sql.shuffle.partitions: "24"
       tasks:
         - task_key: run_realtime_carousel_stream
           description: "Stream bronze raw_user_events through transformWithState 4-tier cascade into native Lakebase Postgres sink."
-          environment_key: serverless_streaming_env
+          job_cluster_key: streaming_ec2_cluster
+          libraries:
+            - whl: "${workspace.root_path}/artifacts/.internal/${var.wheel_filename}"
           python_wheel_task:
             package_name: databricks_realtime_recommender
             entry_point: run_realtime_carousel_stream
@@ -453,6 +517,8 @@ resources:
               - "${var.catalog}"
               - "--trigger-mode"
               - "available_now"
+              - "--trigger-seconds"
+              - "2"
               - "--sink-mode"
               - "native"
               - "--checkpoint-subdir"
@@ -480,8 +546,8 @@ resources:
         - name: "database"
           description: "Lakebase Autoscaling Postgres serving database bound per bundle target (5-min scale-to-zero)"
           postgres:
-            branch: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch_id}"
-            database: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch_id}/databases/databricks-postgres"
+            branch: "${resources.postgres_projects.recommender_oltp.name}/branches/${var.lakebase_branch_id}"
+            database: "${resources.postgres_projects.recommender_oltp.name}/branches/${var.lakebase_branch_id}/databases/databricks-postgres"
             permission: "CAN_CONNECT_AND_CREATE"
         - name: "product-images-volume"
           description: "Unity Catalog Managed Volume hosting 360 256x256 WebP product thumbnails"
@@ -513,20 +579,18 @@ targets:
       root_path: ~/.bundle/${bundle.name}/${bundle.target}
     variables:
       catalog: "data_engineering_dev"
-      experiment_root: "/Workspace/Users/${workspace.current_user.userName}/realtime_recommender/${bundle.target}"
+      experiment_root: "/Shared/realtime_recommender/${bundle.target}"
       # Auto-discovered at runtime when empty; override via BUNDLE_VAR_lakebase_host if needed.
       lakebase_host: ""
-      # Auto-discovered from WorkspaceClient().get_workspace_id() when empty; override via BUNDLE_VAR_zerobus_server_endpoint.
+      # Auto-discovered from WorkspaceClient().get_workspace_id() + zerobus_region when empty; override via BUNDLE_VAR_zerobus_server_endpoint.
       zerobus_server_endpoint: ""
+      # Auto-discovered from Unity Catalog metastore when empty; override via BUNDLE_VAR_zerobus_region if needed.
+      zerobus_region: ""
       zerobus_secret_scope: "recommender-zerobus-dev"  # pragma: allowlist secret
-      performance_target: "STANDARD"
       streaming_pause_status: "PAUSED"
+      streaming_aws_availability: "SPOT_WITH_FALLBACK"
       app_viewer_group: "users"
       enable_test_event_trigger: "true"
-      # Supply deploy_service_principal_id via BUNDLE_VAR_deploy_service_principal_id or --var at deploy time.
-      # NOTE: Never commit real Service Principal IDs or OAuth client secrets; provide secrets via DATABRICKS_CLIENT_SECRET.
-      # Optional Serverless SQL Warehouse ID for UC trace queries; override via BUNDLE_VAR_trace_warehouse_id.
-      trace_warehouse_id: ""
 
   staging:
     mode: production

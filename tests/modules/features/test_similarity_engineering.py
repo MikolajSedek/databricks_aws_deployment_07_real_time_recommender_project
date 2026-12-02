@@ -9,6 +9,8 @@ import pytest
 from pyspark.sql import DataFrame, SparkSession
 
 from src.python.modules.features.similarity_engineering import (
+    CandidateAuxiliaryTables,
+    ProductCandidateConfig,
     build_category_subcategory_bestsellers,
     build_product_to_product_candidates,
     build_subcategory_and_category_similarities,
@@ -17,7 +19,7 @@ from src.python.modules.features.similarity_engineering import (
 )
 from src.python.modules.features.visual_embeddings import VisualSimilarityPair, build_visual_similarity_df
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog, generate_user_personas
-from src.python.modules.ingestion.event_simulator import simulate_historical_events
+from src.python.modules.ingestion.event_simulator import HistoricalSimulationConfig, simulate_historical_events
 from src.python.modules.utils.config import (
     DECAY_LAMBDA_PER_DAY,
     MIN_DECAY_WEIGHT,
@@ -36,10 +38,12 @@ def spark_products_and_events(spark: SparkSession) -> tuple[DataFrame, DataFrame
         users=users,
         products=products,
         reference_time=ref_time,
-        lookback_days=20,
-        purchase_seed_days=40,
-        sessions_per_user=6,
-        seed=11,
+        config=HistoricalSimulationConfig(
+            lookback_days=20,
+            purchase_seed_days=40,
+            sessions_per_user=6,
+            seed=11,
+        ),
     )
     dim_prods = [{k: v for k, v in p.items() if k not in {"grid_sheet_name", "grid_row", "grid_col"}} for p in products]
     return spark.createDataFrame(dim_prods), spark.createDataFrame(events), ref_time
@@ -130,9 +134,8 @@ def test_similarity_and_bestseller_tables_end_to_end(
     candidates_df = build_product_to_product_candidates(
         scored_events_df=scored_df,
         products_df=products_df,
-        bestsellers_df=bestsellers_df,
-        subcat_sim_df=subcat_sim_df,
-        top_k_candidates=15,
+        aux_tables=CandidateAuxiliaryTables(bestsellers_df=bestsellers_df, subcat_sim_df=subcat_sim_df),
+        config=ProductCandidateConfig(top_k_candidates=15),
     )
     assert candidates_df.count() > 0
     assert set(RANKER_FEATURE_COLUMNS).issubset(set(candidates_df.columns))
@@ -175,11 +178,12 @@ def test_visual_similarity_joins_feature_and_augments_cold_start_anchor(
     candidates_df = build_product_to_product_candidates(
         scored_events_df=scored_df,
         products_df=products_df,
-        bestsellers_df=bestsellers_df,
-        subcat_sim_df=subcat_sim_df,
-        visual_sim_df=visual_sim_df,
-        top_k_candidates=10,
-        cold_start_min_behavioral_candidates=5,
+        aux_tables=CandidateAuxiliaryTables(
+            bestsellers_df=bestsellers_df,
+            subcat_sim_df=subcat_sim_df,
+            visual_sim_df=visual_sim_df,
+        ),
+        config=ProductCandidateConfig(top_k_candidates=10, cold_start_min_behavioral_candidates=5),
     )
     cold_rows = candidates_df.filter("anchor_product_id = 'PRD-001'").orderBy("rank_order").collect()
     assert len(cold_rows) == 2

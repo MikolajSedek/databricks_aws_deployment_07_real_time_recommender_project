@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +13,38 @@ from PIL import Image, ImageChops, ImageDraw
 from pydantic.dataclasses import dataclass
 
 from src.python.modules.ingestion.catalog_generator import render_fallback_product_svg
-from src.python.modules.utils.progress import iter_with_progress
+from src.python.modules.utils.progress import ProgressTracker
 
 _RAW_GRID_EXTENSIONS: tuple[str, ...] = (".png", ".webp", ".jpg", ".jpeg")
+
+# Fallback product thumbnail styling constants and layout proportions
+DEFAULT_TILE_SIZE: int = 256  # Standard width/height of sliced product thumbnail
+DEFAULT_INSET_MARGIN_RATIO: float = 0.03  # Fractional inset trim applied to each 3x3 cell edge
+DEFAULT_WEBP_QUALITY: int = 85  # Compression quality factor for WebP thumbnails
+DEFAULT_SLICE_MAX_WORKERS: int = 8  # Concurrent threads for GIL-releasing Pillow LANCZOS/libwebp encoding
+DEFAULT_WHITE_RGB: tuple[int, int, int] = (255, 255, 255)
+DEFAULT_ACCENT_FALLBACK_RGB: tuple[int, int, int] = (30, 58, 95)  # Navy fallback for invalid hex
+DEFAULT_TEXT_COLOR_MUTED: tuple[int, int, int] = (100, 116, 139)  # Slate-500
+DEFAULT_TEXT_COLOR_TITLE: tuple[int, int, int] = (15, 23, 42)  # Slate-900
+DEFAULT_TEXT_COLOR_SUBTITLE: tuple[int, int, int] = (71, 85, 105)  # Slate-600
+DEFAULT_PANEL_TINT_FACTOR: float = 0.14  # Soft tint blend factor for top studio card panel
+DEFAULT_PANEL_MARGIN_RATIO: float = 0.05  # Margin relative to tile size
+DEFAULT_PANEL_BOTTOM_RATIO: float = 0.56  # Bottom boundary of rounded panel relative to tile size
+DEFAULT_CIRCLE_Y_RATIO: float = 0.30  # Vertical center of accent circle
+DEFAULT_CIRCLE_RADIUS_RATIO: float = 0.15  # Radius of accent circle relative to tile size
+DEFAULT_MAX_NAME_DISPLAY_CHARS: int = 30  # Truncation limit for rendered product title
+DEFAULT_MAX_LINE_CHARS: int = 34  # Truncation limit for metadata lines
+
+
+@dataclass(frozen=True)
+class GridSliceConfig:
+    """Validated image rendering, concurrency, and fallback options for 3x3 contact-sheet slicing."""
+
+    tile_size: int = DEFAULT_TILE_SIZE
+    inset_margin_ratio: float = DEFAULT_INSET_MARGIN_RATIO
+    webp_quality: int = DEFAULT_WEBP_QUALITY
+    write_svg_fallback: bool = True
+    max_workers: int = DEFAULT_SLICE_MAX_WORKERS
 
 
 @dataclass(frozen=True)
@@ -25,6 +56,16 @@ class GridSliceSummary:
     webp_fallback_cards: int
     svg_fallback_cards: int
     total_products: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _GridProcessContext:
+    """Shared read-only directories, product lookup, and slice config passed to grid worker threads."""
+
+    raw_grids_dir: Path
+    output_dir: Path
+    products_by_id: dict[str, dict[str, Any]]
+    config: GridSliceConfig
 
 
 def _center_tile_on_white_canvas(tile: Image.Image, tile_size: int) -> Image.Image:
@@ -50,15 +91,15 @@ def slice_grid_image_to_webp(
     grid_image_path: Path,
     product_ids: list[str],
     output_dir: Path,
-    tile_size: int = 256,
-    inset_margin_ratio: float = 0.03,
-    webp_quality: int = 85,
+    *,
+    config: GridSliceConfig | None = None,
 ) -> list[Path]:
     """Slice a single 3x3 square contact sheet into 9 centered WebP product thumbnails."""
+    cfg = config or GridSliceConfig()
     if len(product_ids) != 9:
         raise ValueError(f"A 3x3 contact sheet requires exactly 9 product_ids, got {len(product_ids)}.")
-    if not 0.0 <= inset_margin_ratio < 0.25:
-        raise ValueError(f"inset_margin_ratio must be in [0.0, 0.25), got {inset_margin_ratio}.")
+    if not 0.0 <= cfg.inset_margin_ratio < 0.25:
+        raise ValueError(f"inset_margin_ratio must be in [0.0, 0.25), got {cfg.inset_margin_ratio}.")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     written_paths: list[Path] = []
@@ -68,8 +109,8 @@ def slice_grid_image_to_webp(
         width, height = img.size
         cell_w = width / 3.0
         cell_h = height / 3.0
-        inset_x = cell_w * inset_margin_ratio
-        inset_y = cell_h * inset_margin_ratio
+        inset_x = cell_w * cfg.inset_margin_ratio
+        inset_y = cell_h * cfg.inset_margin_ratio
 
         for idx, product_id in enumerate(product_ids):
             row = idx // 3
@@ -80,29 +121,12 @@ def slice_grid_image_to_webp(
             bottom = int(round((row + 1) * cell_h - inset_y))
 
             tile = img.crop((left, top, right, bottom))
-            centered = _center_tile_on_white_canvas(tile, tile_size=tile_size)
+            centered = _center_tile_on_white_canvas(tile, tile_size=cfg.tile_size)
             out_path = output_dir / f"{product_id}.webp"
-            centered.save(out_path, format="WEBP", quality=webp_quality, method=6)
+            centered.save(out_path, format="WEBP", quality=cfg.webp_quality, method=6)
             written_paths.append(out_path)
 
     return written_paths
-
-
-# Fallback product thumbnail styling constants and layout proportions
-DEFAULT_TILE_SIZE: int = 256  # Standard width/height of sliced product thumbnail
-DEFAULT_WEBP_QUALITY: int = 85  # Compression quality factor for WebP thumbnails
-DEFAULT_WHITE_RGB: tuple[int, int, int] = (255, 255, 255)
-DEFAULT_ACCENT_FALLBACK_RGB: tuple[int, int, int] = (30, 58, 95)  # Navy fallback for invalid hex
-DEFAULT_TEXT_COLOR_MUTED: tuple[int, int, int] = (100, 116, 139)  # Slate-500
-DEFAULT_TEXT_COLOR_TITLE: tuple[int, int, int] = (15, 23, 42)  # Slate-900
-DEFAULT_TEXT_COLOR_SUBTITLE: tuple[int, int, int] = (71, 85, 105)  # Slate-600
-DEFAULT_PANEL_TINT_FACTOR: float = 0.14  # Soft tint blend factor for top studio card panel
-DEFAULT_PANEL_MARGIN_RATIO: float = 0.05  # Margin relative to tile size
-DEFAULT_PANEL_BOTTOM_RATIO: float = 0.56  # Bottom boundary of rounded panel relative to tile size
-DEFAULT_CIRCLE_Y_RATIO: float = 0.30  # Vertical center of accent circle
-DEFAULT_CIRCLE_RADIUS_RATIO: float = 0.15  # Radius of accent circle relative to tile size
-DEFAULT_MAX_NAME_DISPLAY_CHARS: int = 30  # Truncation limit for rendered product title
-DEFAULT_MAX_LINE_CHARS: int = 34  # Truncation limit for metadata lines
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -203,72 +227,111 @@ def _render_grid_fallback_cards(
     products_by_id: dict[str, dict[str, Any]],
     output_dir: Path,
     *,
-    tile_size: int,
-    write_svg_fallback: bool,
+    config: GridSliceConfig,
 ) -> tuple[int, int]:
     """Render WebP and optional SVG studio fallback cards for products lacking a raw grid sheet."""
     webp_written = 0
     svg_written = 0
     for pid in product_ids:
         product = products_by_id[pid]
-        render_fallback_product_webp(product, output_dir / f"{pid}.webp", tile_size=tile_size)
+        render_fallback_product_webp(
+            product,
+            output_dir / f"{pid}.webp",
+            tile_size=config.tile_size,
+            webp_quality=config.webp_quality,
+        )
         webp_written += 1
-        if write_svg_fallback:
+        if config.write_svg_fallback:
             (output_dir / f"{pid}.svg").write_text(render_fallback_product_svg(product), encoding="utf-8")
             svg_written += 1
     return webp_written, svg_written
+
+
+def _process_single_grid(
+    grid: dict[str, Any],
+    ctx: _GridProcessContext,
+) -> tuple[int, int, int, int]:
+    """Slice one raw grid sheet or synthesize its 9 fallback cards, returning per-grid counts."""
+    sheet_name = str(grid["grid_sheet_name"])
+    product_ids = list(grid["product_ids"])
+    candidate_file = _find_raw_grid_file(ctx.raw_grids_dir, sheet_name)
+
+    if candidate_file is not None:
+        slice_grid_image_to_webp(candidate_file, product_ids, ctx.output_dir, config=ctx.config)
+        _unlink_stale_svg_fallbacks(ctx.output_dir, product_ids)
+        return 1, len(product_ids), 0, 0
+
+    logger.debug("Raw grid '{}' not found in '{}'; rendering studio fallback cards.", sheet_name, ctx.raw_grids_dir)
+    webp_delta, svg_delta = _render_grid_fallback_cards(
+        product_ids, ctx.products_by_id, ctx.output_dir, config=ctx.config
+    )
+    return 0, 0, webp_delta, svg_delta
+
+
+def _run_grid_tasks(
+    grids: list[dict[str, Any]],
+    ctx: _GridProcessContext,
+) -> tuple[int, int, int, int]:
+    """Execute per-grid slicing/rendering sequentially or via a bounded ThreadPoolExecutor."""
+    totals = [0, 0, 0, 0]
+    if not grids:
+        return 0, 0, 0, 0
+
+    workers = max(1, min(int(ctx.config.max_workers), len(grids)))
+    with ProgressTracker(desc="Slicing catalog grids", total=len(grids), unit="grid") as progress:
+        if workers <= 1:
+            for grid in grids:
+                counts = _process_single_grid(grid, ctx)
+                for idx, val in enumerate(counts):
+                    totals[idx] += val
+                progress.update(1)
+            return totals[0], totals[1], totals[2], totals[3]
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(_process_single_grid, grid, ctx) for grid in grids]
+            try:
+                for future in as_completed(futures):
+                    counts = future.result()
+                    for idx, val in enumerate(counts):
+                        totals[idx] += val
+                    progress.update(1)
+            except BaseException:
+                for pending in futures:
+                    pending.cancel()
+                raise
+    return totals[0], totals[1], totals[2], totals[3]
 
 
 def process_catalog_grids_and_fallbacks(
     manifest_path: Path,
     raw_grids_dir: Path,
     output_dir: Path,
-    tile_size: int = 256,
-    inset_margin_ratio: float = 0.03,
-    write_svg_fallback: bool = True,
+    *,
+    config: GridSliceConfig | None = None,
 ) -> GridSliceSummary:
     """Slice all available 3x3 raw grid PNG/WebP/JPG sheets and render studio fallbacks for missing grids."""
+    cfg = config or GridSliceConfig()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     products_by_id = {p["product_id"]: p for p in manifest["products"]}
     grids: list[dict[str, Any]] = manifest["grids"]
 
     logger.info(
-        "Processing {} catalog grids ({} products) from '{}' -> '{}' (tile_size={}px).",
+        "Processing {} catalog grids ({} products) from '{}' -> '{}' (tile_size={}px, max_workers={}).",
         len(grids),
         len(products_by_id),
         raw_grids_dir,
         output_dir,
-        tile_size,
+        cfg.tile_size,
+        cfg.max_workers,
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    grids_sliced = 0
-    webp_from_grids = 0
-    webp_fallback_cards = 0
-    svg_fallback_cards = 0
-
-    for grid in iter_with_progress(grids, desc="Slicing catalog grids", unit="grid"):
-        sheet_name = str(grid["grid_sheet_name"])
-        product_ids = list(grid["product_ids"])
-        candidate_file = _find_raw_grid_file(raw_grids_dir, sheet_name)
-
-        if candidate_file is not None:
-            slice_grid_image_to_webp(
-                grid_image_path=candidate_file,
-                product_ids=product_ids,
-                output_dir=output_dir,
-                tile_size=tile_size,
-                inset_margin_ratio=inset_margin_ratio,
-            )
-            _unlink_stale_svg_fallbacks(output_dir, product_ids)
-            grids_sliced += 1
-            webp_from_grids += len(product_ids)
-        else:
-            logger.debug("Raw grid '{}' not found in '{}'; rendering studio fallback cards.", sheet_name, raw_grids_dir)
-            webp_delta, svg_delta = _render_grid_fallback_cards(
-                product_ids, products_by_id, output_dir, tile_size=tile_size, write_svg_fallback=write_svg_fallback
-            )
-            webp_fallback_cards += webp_delta
-            svg_fallback_cards += svg_delta
+    ctx = _GridProcessContext(
+        raw_grids_dir=raw_grids_dir,
+        output_dir=output_dir,
+        products_by_id=products_by_id,
+        config=cfg,
+    )
+    grids_sliced, webp_from_grids, webp_fallback_cards, svg_fallback_cards = _run_grid_tasks(grids, ctx)
 
     summary = GridSliceSummary(
         grids_sliced=grids_sliced,

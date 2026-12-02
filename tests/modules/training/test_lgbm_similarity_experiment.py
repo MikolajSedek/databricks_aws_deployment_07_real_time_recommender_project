@@ -8,6 +8,8 @@ import pandas as pd
 import pytest
 
 from src.python.modules.training.lgbm_similarity_experiment import (
+    RankerExperimentFolds,
+    RankerExperimentOptions,
     run_lgbm_similarity_ranker_experiment,
     score_candidates_with_champion_ranker,
 )
@@ -69,12 +71,12 @@ def test_run_lgbm_similarity_ranker_experiment_end_to_end(
     outcome = run_lgbm_similarity_ranker_experiment(
         spark=None,
         config=config,
-        train_fold=train_f,
-        val_fold=val_f,
-        test_fold=test_f,
-        n_trials=2,
-        spark_parallelism=1,
-        visual_pairs_available=visual_pairs_available,
+        folds=RankerExperimentFolds(train_fold=train_f, val_fold=val_f, test_fold=test_f),
+        options=RankerExperimentOptions(
+            n_trials=2,
+            spark_parallelism=1,
+            visual_pairs_available=visual_pairs_available,
+        ),
     )
     assert outcome.run_id
     assert outcome.model_version == "1"

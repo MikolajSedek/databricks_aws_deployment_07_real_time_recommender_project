@@ -12,6 +12,9 @@ from pyspark.sql import types as T
 from pytest_mock import MockerFixture
 
 from src.python.modules.streaming.lakebase_sink import (
+    LakebaseConnectionSpec,
+    LakebaseSyncOptions,
+    NativeLakebaseSinkConfig,
     _normalize_timestamp,
     _open_lakebase_connection,
     build_native_lakebase_sink_options,
@@ -117,12 +120,14 @@ def test_normalize_timestamp_rejects_invalid_values(bad_value: Any) -> None:
 def test_build_native_lakebase_sink_options_returns_documented_keys() -> None:
     """Verify native Lakebase sink options strictly match documented DBR 18 LTS keys."""
     opts = build_native_lakebase_sink_options(
-        endpoint_ref="recommender-oltp-dev.production.primary",
-        database="databricks_postgres",
-        dbtable="public.user_realtime_recommendations",
-        upsert_key="user_id",
-        batch_size=500,
-        batch_interval="100 milliseconds",
+        NativeLakebaseSinkConfig(
+            endpoint_ref="recommender-oltp-dev.production.primary",
+            database="databricks_postgres",
+            dbtable="public.user_realtime_recommendations",
+            upsert_key="user_id",
+            batch_size=500,
+            batch_interval="100 milliseconds",
+        )
     )
     assert opts == {
         "endpoint": "recommender-oltp-dev.production.primary",
@@ -151,7 +156,7 @@ def test_build_native_lakebase_sink_options_rejects_invalid_inputs(
 ) -> None:
     """Verify invalid native Lakebase sink option values fail fast with descriptive ValueErrors."""
     with pytest.raises(ValueError, match=error_pattern):
-        build_native_lakebase_sink_options(**kwargs)
+        build_native_lakebase_sink_options(NativeLakebaseSinkConfig(**kwargs))
 
 
 def test_project_carousel_stream_for_lakebase_sink_maps_jsonb_and_timestamptz(
@@ -217,14 +222,22 @@ def test_open_lakebase_connection_enforces_tls_and_identity(
     provider = LakebaseTokenProvider(token_fetcher=lambda: "mock-oauth-token")
 
     with pytest.raises(ValueError, match="db_user, PGUSER, or DATABRICKS_CLIENT_ID"):
-        _open_lakebase_connection("lakebase.example.local", "databricks_postgres", provider)
+        _open_lakebase_connection(
+            LakebaseConnectionSpec(
+                lakebase_host="lakebase.example.local",
+                database_name="databricks_postgres",
+                token_provider=provider,
+            )
+        )
 
-    connect_mock = mocker.patch("src.python.modules.streaming.lakebase_sink.psycopg.connect")
+    connect_mock = mocker.patch("src.python.modules.streaming.lakebase_psycopg_sink.psycopg.connect")
     _open_lakebase_connection(
-        "lakebase.example.local",
-        "databricks_postgres",
-        provider,
-        db_user="sp-streaming-id",
+        LakebaseConnectionSpec(
+            lakebase_host="lakebase.example.local",
+            database_name="databricks_postgres",
+            token_provider=provider,
+            db_user="sp-streaming-id",
+        )
     )
     connect_mock.assert_called_once_with(
         host="lakebase.example.local",
@@ -259,10 +272,12 @@ def test_upsert_batch_to_lakebase_executes_version_guarded_two_table_upsert(
     count = upsert_batch_to_lakebase(
         batch_df=fake_batch_df,
         batch_id=7,
-        lakebase_host="lakebase.example.local",
-        database_name="databricks_postgres",
-        token_provider=provider,
-        connection_factory=lambda: fake_conn,
+        conn_spec=LakebaseConnectionSpec(
+            lakebase_host="lakebase.example.local",
+            database_name="databricks_postgres",
+            token_provider=provider,
+            connection_factory=lambda: fake_conn,
+        ),
     )
     assert count == 1
     fake_conn.transaction.assert_called_once()
@@ -312,10 +327,12 @@ def test_upsert_batch_skips_recent_events_when_version_guard_rejects_stale_snaps
     applied = upsert_batch_to_lakebase(
         batch_df=fake_batch_df,
         batch_id=8,
-        lakebase_host="lakebase.example.local",
-        database_name="databricks_postgres",
-        token_provider=provider,
-        connection_pool=fake_pool,
+        conn_spec=LakebaseConnectionSpec(
+            lakebase_host="lakebase.example.local",
+            database_name="databricks_postgres",
+            token_provider=provider,
+            connection_pool=fake_pool,
+        ),
     )
     assert applied == 0
     executed_sqls = [call.args[0] for call in fake_cursor.execute.call_args_list]
@@ -357,11 +374,13 @@ def test_sync_dimensions_to_lakebase_upserts_users_and_products(mocker: MockerFi
                 "image_volume_path": "/Volumes/recommender_dev/gold/product_images/PRD-001.webp",
             }
         ],
-        lakebase_host="lakebase.example.local",
-        database_name="databricks_postgres",
-        token_provider=provider,
-        ensure_schema=False,
-        connection_factory=lambda: fake_conn,
+        conn_spec=LakebaseConnectionSpec(
+            lakebase_host="lakebase.example.local",
+            database_name="databricks_postgres",
+            token_provider=provider,
+            connection_factory=lambda: fake_conn,
+        ),
+        options=LakebaseSyncOptions(ensure_schema=False),
     )
     assert counts == {"users_synced": 1, "products_synced": 1}
     executed_sqls = [call.args[0] for call in fake_cursor.execute.call_args_list]
@@ -385,12 +404,13 @@ def test_seed_lakebase_initial_state_bootstraps_ddls_and_chunks_users(
     snapshots = [{**sample_snapshot_rows[0], "user_id": f"USR-{i:05d}"} for i in range(1, 6)]
     seeded = seed_lakebase_initial_state(
         initial_snapshots=snapshots,
-        lakebase_host="lakebase.example.local",
-        database_name="databricks_postgres",
-        token_provider=provider,
-        chunk_size=2,
-        ensure_schema=True,
-        connection_factory=lambda: fake_conn,
+        conn_spec=LakebaseConnectionSpec(
+            lakebase_host="lakebase.example.local",
+            database_name="databricks_postgres",
+            token_provider=provider,
+            connection_factory=lambda: fake_conn,
+        ),
+        options=LakebaseSyncOptions(chunk_size=2, ensure_schema=True),
     )
     assert seeded == 5
     # 1 schema DDL tx + 3 chunk transactions (2 + 2 + 1)

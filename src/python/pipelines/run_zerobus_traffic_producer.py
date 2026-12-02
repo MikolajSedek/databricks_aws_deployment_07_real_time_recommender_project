@@ -8,13 +8,17 @@ from pyspark.sql import SparkSession
 
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog, generate_user_personas
 from src.python.modules.ingestion.zerobus_producer import (
+    DEFAULT_ZEROBUS_BATCH_DELAY_MS,
     DEFAULT_ZEROBUS_BATCH_SIZE,
     DEFAULT_ZEROBUS_BATCHES_PER_ROUND,
     DEFAULT_ZEROBUS_CLIENT_ID_KEY,
     DEFAULT_ZEROBUS_CLIENT_SECRET_KEY,
     DEFAULT_ZEROBUS_FLUSH_EVERY_BATCHES,
     DEFAULT_ZEROBUS_INGEST_CHUNK_SIZE,
+    ZerobusBatchRunConfig,
+    ZerobusClientOptions,
     ZerobusPublishStats,
+    ZerobusTrafficOptions,
     stream_live_ecommerce_traffic,
 )
 from src.python.modules.utils.config import RecommenderProjectConfig, resolve_default_catalog
@@ -52,7 +56,7 @@ def _emit_publish_summary(target_table_fqn: str, stats: ZerobusPublishStats) -> 
     help="Batches per Markov-chain round before flushing and starting the next round.",
 )
 @click.option("--batch-size", default=DEFAULT_ZEROBUS_BATCH_SIZE, type=int, show_default=True)
-@click.option("--batch-delay-ms", default=0, type=int, show_default=True)
+@click.option("--batch-delay-ms", default=DEFAULT_ZEROBUS_BATCH_DELAY_MS, type=int, show_default=True)
 @click.option("--flush-every-batches", default=DEFAULT_ZEROBUS_FLUSH_EVERY_BATCHES, type=int, show_default=True)
 @click.option(
     "--ingest-chunk-size",
@@ -69,7 +73,7 @@ def _emit_publish_summary(target_table_fqn: str, stats: ZerobusPublishStats) -> 
 @click.option("--client-id-secret-key", default=DEFAULT_ZEROBUS_CLIENT_ID_KEY, show_default=True)
 @click.option("--client-secret-key", default=DEFAULT_ZEROBUS_CLIENT_SECRET_KEY, show_default=True)
 @click.option("--seed", default=42, type=int, show_default=True)
-def main(
+def main(  # noqa: PLR0913  # Click CLI option parameters
     catalog: str,
     events_per_second: int,
     duration_seconds: int,
@@ -105,28 +109,37 @@ def main(
     )
     products = generate_product_catalog(volume_base_path=config.product_images_volume_path)
     users = generate_user_personas(seed=seed)
-    stats = stream_live_ecommerce_traffic(
-        users=users,
-        products=products,
-        target_table_fqn=config.raw_events_fqn,
-        events_per_second=events_per_second,
-        duration_seconds=duration_seconds,
-        mode=mode,
-        spark=_resolve_optional_spark(mode),
-        seed=seed,
-        num_batches=num_batches,
-        batches_per_round=batches_per_round,
-        batch_size=batch_size,
-        batch_delay_ms=batch_delay_ms,
-        flush_every_batches=flush_every_batches,
-        ingest_chunk_size=ingest_chunk_size,
+    client_opts = ZerobusClientOptions(
         server_endpoint=zerobus_endpoint,
         workspace_url=workspace_url,
         zerobus_region=zerobus_region,
         secret_scope=secret_scope,
         client_id_key=client_id_secret_key,
         client_secret_key=client_secret_key,
+        spark=_resolve_optional_spark(mode),
     )
+    batch_run = (
+        ZerobusBatchRunConfig(
+            num_batches=num_batches,
+            batches_per_round=batches_per_round,
+            batch_size=batch_size,
+            batch_delay_ms=batch_delay_ms,
+            flush_every_batches=flush_every_batches,
+            ingest_chunk_size=ingest_chunk_size,
+            seed=seed,
+        )
+        if num_batches is not None and num_batches > 0
+        else None
+    )
+    traffic_opts = ZerobusTrafficOptions(
+        events_per_second=events_per_second,
+        duration_seconds=duration_seconds,
+        mode=mode,
+        seed=seed,
+        batch_run=batch_run,
+        client=client_opts,
+    )
+    stats = stream_live_ecommerce_traffic(users, products, config.raw_events_fqn, options=traffic_opts)
     _emit_publish_summary(config.raw_events_fqn, stats)
 
 

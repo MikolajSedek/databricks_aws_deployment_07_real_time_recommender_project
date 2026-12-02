@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import random
 import threading
@@ -11,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
-from backend import _load_image_from_dir, _PerUserRateLimiter, _ThreadSafeImageCache
+from backend_helpers import _load_image_from_dir, _PerUserRateLimiter, _ThreadSafeImageCache
 from loguru import logger
 from models import CarouselRecommendation, UserEventCard, UserProfile, UserRealtimeSnapshot
 from runtime_clients import VALID_EVENT_TYPES
@@ -30,6 +31,29 @@ _MOCK_LOOKBACK_DAYS: int = 7
 _MOCK_PURCHASE_SEED_DAYS: int = 35
 _MOCK_SESSIONS_PER_USER: int = 4
 _MOCK_STAGGER_SECONDS: int = 15
+
+
+@dataclasses.dataclass(frozen=True)
+class MockP2PGraphConfig:
+    """Weights and neighbor caps governing the synthetic P2P candidate graph."""
+
+    peer_weight: float = DEFAULT_MOCK_PEER_SIM_WEIGHT
+    comp_weight: float = DEFAULT_MOCK_COMPLEMENTARY_NEIGHBOR_WEIGHT
+    max_comp: int = DEFAULT_MOCK_MAX_COMP_NEIGHBORS
+    max_candidates: int = DEFAULT_MOCK_MAX_P2P_CANDIDATES
+
+
+_DEFAULT_MOCK_P2P_CONFIG = MockP2PGraphConfig()
+
+
+@dataclasses.dataclass(frozen=True)
+class MockBackendRuntime:
+    """Optional injectable runtime collaborators for LocalMockBackend."""
+
+    images_dir: Path | None = None
+    clock: Callable[[], datetime] | None = None
+    image_cache: _ThreadSafeImageCache | None = None
+    rate_limiter: _PerUserRateLimiter | None = None
 
 
 def _build_mock_lookups(
@@ -75,24 +99,26 @@ def _collect_complementary_neighbors(
 def _build_mock_p2p_candidates(
     products: list[dict[str, Any]],
     by_subcat: dict[str, list[dict[str, Any]]],
-    peer_weight: float = DEFAULT_MOCK_PEER_SIM_WEIGHT,
-    comp_weight: float = DEFAULT_MOCK_COMPLEMENTARY_NEIGHBOR_WEIGHT,
-    max_comp: int = DEFAULT_MOCK_MAX_COMP_NEIGHBORS,
-    max_candidates: int = DEFAULT_MOCK_MAX_P2P_CANDIDATES,
+    config: MockP2PGraphConfig = _DEFAULT_MOCK_P2P_CONFIG,
 ) -> dict[str, list[dict[str, Any]]]:
     """Construct synthetic Stage-1 & Stage-2 P2P candidate graph with peer and complementary links."""
     p2p_candidates: dict[str, list[dict[str, Any]]] = {}
     for prod in products:
         pid = prod["product_id"]
         neighbors: list[dict[str, Any]] = [
-            {**peer, "score": peer_weight, "complementary_flag": 0.0}
+            {**peer, "score": config.peer_weight, "complementary_flag": 0.0}
             for peer in by_subcat[prod["subcategory"]]
             if peer["product_id"] != pid
         ]
         neighbors.extend(
-            _collect_complementary_neighbors(prod["complementary_subcategories"], by_subcat, comp_weight, max_comp)
+            _collect_complementary_neighbors(
+                prod["complementary_subcategories"],
+                by_subcat,
+                config.comp_weight,
+                config.max_comp,
+            )
         )
-        p2p_candidates[pid] = neighbors[:max_candidates]
+        p2p_candidates[pid] = neighbors[: config.max_candidates]
     return p2p_candidates
 
 
@@ -203,36 +229,52 @@ class LocalMockBackend:
         self,
         num_users: int = 40,
         seed: int = 42,
-        images_dir: Path | None = None,
-        clock: Callable[[], datetime] | None = None,
-        image_cache: _ThreadSafeImageCache | None = None,
-        rate_limiter: _PerUserRateLimiter | None = None,
+        *,
+        runtime: MockBackendRuntime | None = None,
     ) -> None:
         """Seed realistic mock users, last-20 events, exclusions, and live 10-item carousels."""
-        from src.python.modules.ingestion.catalog_generator import (
-            generate_product_catalog,
-            generate_user_personas,
-            render_fallback_product_svg,
+        from src.python.modules.ingestion.catalog_generator import render_fallback_product_svg
+        from src.python.modules.streaming.carousel_cascade import (
+            CarouselExclusionSets,
+            CarouselSnapshotContext,
+            build_top_10_carousel,
         )
-        from src.python.modules.streaming.carousel_cascade import build_top_10_carousel
         from src.python.modules.utils.config import EVENT_POINTS
 
+        rt = runtime or MockBackendRuntime()
         self._render_svg = render_fallback_product_svg
         self._build_carousel = build_top_10_carousel
+        self._exclusions_cls = CarouselExclusionSets
+        self._snapshot_ctx_cls = CarouselSnapshotContext
         self._event_points = EVENT_POINTS
-        self._clock: Callable[[], datetime] = clock if clock is not None else (lambda: datetime.now(UTC))
+        self._clock: Callable[[], datetime] = rt.clock if rt.clock is not None else (lambda: datetime.now(UTC))
         self._lock = threading.Lock()
-        self._rate_limiter = rate_limiter if rate_limiter is not None else _PerUserRateLimiter()
+        self._rate_limiter = rt.rate_limiter if rt.rate_limiter is not None else _PerUserRateLimiter()
         self._image_cache = (
-            image_cache
-            if image_cache is not None
+            rt.image_cache
+            if rt.image_cache is not None
             else _ThreadSafeImageCache(max_entries=DEFAULT_MOCK_IMAGE_CACHE_ENTRIES)
         )
         self._images_dir = (
-            images_dir
-            if images_dir is not None
+            rt.images_dir
+            if rt.images_dir is not None
             else (Path(__file__).resolve().parents[3] / "assets" / "sliced_thumbnails")
         )
+        self._init_catalog_and_lookups(num_users=num_users, seed=seed)
+        self._user_state: dict[str, dict[str, Any]] = {}
+
+        simulated_count = self._initialize_user_states(seed=seed, now_utc=self._clock())
+        logger.info(
+            "Initialized LocalMockBackend (users={}, products={}, simulated_events={}).",
+            len(self._user_state),
+            len(self._products),
+            simulated_count,
+        )
+
+    def _init_catalog_and_lookups(self, *, num_users: int, seed: int) -> None:
+        """Generate synthetic 360-SKU catalog, user personas, and in-memory cascade lookup tables."""
+        from src.python.modules.ingestion.catalog_generator import generate_product_catalog, generate_user_personas
+        from src.python.modules.streaming.carousel_cascade import CarouselLookupTables
 
         self._products = generate_product_catalog()
         self._products_by_id = {p["product_id"]: p for p in self._products}
@@ -247,18 +289,14 @@ class LocalMockBackend:
             )
             for u in self._users_raw
         }
-
         self._cat_sim: dict[str, list[tuple[str, float]]] = {}
         by_subcat, self._bestsellers, self._subcat_sim = _build_mock_lookups(self._products)
         self._p2p_candidates = _build_mock_p2p_candidates(self._products, by_subcat)
-        self._user_state: dict[str, dict[str, Any]] = {}
-
-        simulated_count = self._initialize_user_states(seed=seed, now_utc=self._clock())
-        logger.info(
-            "Initialized LocalMockBackend (users={}, products={}, simulated_events={}).",
-            len(self._user_state),
-            len(self._products),
-            simulated_count,
+        self._lookups = CarouselLookupTables(
+            p2p_candidates=self._p2p_candidates,
+            subcat_sim_lookup=self._subcat_sim,
+            cat_sim_lookup=self._cat_sim,
+            bestsellers_lookup=self._bestsellers,
         )
 
     def _seed_single_user_state(
@@ -283,15 +321,13 @@ class LocalMockBackend:
         ]
         carousel = self._build_carousel(
             recent_events=recent_20,
-            p2p_candidates=self._p2p_candidates,
-            subcat_sim_lookup=self._subcat_sim,
-            cat_sim_lookup=self._cat_sim,
-            bestsellers_lookup=self._bestsellers,
-            excluded_30m=excl_30m,
-            excluded_cart_wishlist=excl_cw,
-            excluded_90d_purchased=excl_90d,
-            previous_rank_map={},
-            previous_version=0,
+            lookups=self._lookups,
+            exclusions=self._exclusions_cls(
+                excluded_30m=excl_30m,
+                excluded_cart_wishlist=excl_cw,
+                excluded_90d_purchased=excl_90d,
+            ),
+            snapshot=self._snapshot_ctx_cls(previous_rank_map={}, previous_version=0),
         )
         return {
             "carousel_version": carousel.carousel_version,
@@ -306,16 +342,21 @@ class LocalMockBackend:
 
     def _initialize_user_states(self, *, seed: int, now_utc: datetime) -> int:
         """Simulate historical interactions and populate initial per-user state dicts."""
-        from src.python.modules.ingestion.event_simulator import simulate_historical_events
+        from src.python.modules.ingestion.event_simulator import (
+            HistoricalSimulationConfig,
+            simulate_historical_events,
+        )
 
         hist_events = simulate_historical_events(
             users=self._users_raw,
             products=self._products,
             reference_time=now_utc,
-            lookback_days=_MOCK_LOOKBACK_DAYS,
-            purchase_seed_days=_MOCK_PURCHASE_SEED_DAYS,
-            sessions_per_user=_MOCK_SESSIONS_PER_USER,
-            seed=seed,
+            config=HistoricalSimulationConfig(
+                lookback_days=_MOCK_LOOKBACK_DAYS,
+                purchase_seed_days=_MOCK_PURCHASE_SEED_DAYS,
+                sessions_per_user=_MOCK_SESSIONS_PER_USER,
+                seed=seed,
+            ),
         )
         events_by_user: dict[str, list[dict[str, Any]]] = {}
         for evt in hist_events:
@@ -425,15 +466,16 @@ class LocalMockBackend:
 
         carousel = self._build_carousel(
             recent_events=state["recent_events"],
-            p2p_candidates=self._p2p_candidates,
-            subcat_sim_lookup=self._subcat_sim,
-            cat_sim_lookup=self._cat_sim,
-            bestsellers_lookup=self._bestsellers,
-            excluded_30m=state["excluded_30m"],
-            excluded_cart_wishlist=state["excluded_cw"],
-            excluded_90d_purchased=state["excluded_90d"],
-            previous_rank_map=state["prev_ranks"],
-            previous_version=prev_version,
+            lookups=self._lookups,
+            exclusions=self._exclusions_cls(
+                excluded_30m=state["excluded_30m"],
+                excluded_cart_wishlist=state["excluded_cw"],
+                excluded_90d_purchased=state["excluded_90d"],
+            ),
+            snapshot=self._snapshot_ctx_cls(
+                previous_rank_map=state["prev_ranks"],
+                previous_version=prev_version,
+            ),
         )
         state["carousel_version"] = carousel.carousel_version
         state["prev_ranks"] = carousel.next_rank_map

@@ -50,7 +50,7 @@ jobs:
           echo "### Pre-commit Quality & Security Checks" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Python Runtime**: \`${{ inputs.python_version }}\` via \`uv\` lockfile" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Style & Formatting**: Ruff + Black (\`--line-length=120\`)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Function Complexity Guard**: \`scripts/check_function_complexity.py\` (<=70 lines, CC < 10)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Complexity & Sizing**: Ruff (\`C901\`/\`PLR0911-0915\`), \`complexipy\` (<=15), Pylint \`C0302\` (<=1,000 lines)" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Static Typing**: Mypy (\`src/python\`, \`tests\`)" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Security & Secret Scanning**: Bandit + detect-secrets + detect-aws-credentials" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Docs & YAML**: Interrogate (>=95% docstrings), Codespell, Yamllint" >> "$GITHUB_STEP_SUMMARY"

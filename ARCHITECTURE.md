@@ -1,5 +1,5 @@
 # Enterprise Real-Time E-Commerce Recommender System Architecture
-## Zerobus Ingest (10M Batches / 10k Rounds), Visual Embeddings (Precomputed CSV + SigLIP + Adaptive Exact/HNSW), MLflow 3 + LightGBM Learning-to-Rank, Lakeflow Spark Declarative Pipelines, Serverless Structured Streaming `transformWithState` (`format="postgresql"`), Lakebase Postgres 17 & Databricks Apps (Dash WebUI) on AWS
+## Zerobus Ingest (10M Batches / 10k Rounds), Visual Embeddings (Precomputed CSV + SigLIP + Adaptive Exact/HNSW), MLflow 3 + LightGBM Learning-to-Rank, Lakeflow Spark Declarative Pipelines, AWS Fleet Structured Streaming `transformWithState` (`format="postgresql"`), Lakebase Postgres 17 & Databricks Apps (Dash WebUI) on AWS
 
 ---
 
@@ -29,9 +29,9 @@ This document specifies the current, production-hardened end-to-end architecture
 2. **Maximally Realistic Latent-Factor E-Commerce Event Simulation (1-Month Historical Backfill + 10M-Batch Live Zerobus Stream)**:
    - A demographic- and style-aware **Markov-chain session simulator** modeling realistic affinity matrices across gender, age cohort, life stage (e.g., parents buying children's apparel vs. teenagers buying streetwear, footwear buyers cross-shopping trousers/socks), price sensitivity, and brand affinity.
    - **Phase 1 (Batch Backfill)**: Populates a full 30-day historical baseline (~2.0M events, plus 90-day purchase history) directly into `<catalog>.bronze.raw_user_events` with high-selectivity Delta **Liquid Clustering** (`CLUSTER BY (event_date, user_id)`).
-   - **Phase 2 (High-Throughput Live Zerobus Streaming Ingest — 10,000,000 Batches / 1,000 Rounds)**: An on-demand **Serverless Standard** job (`recommender_traffic_producer`) and interactive Notebook producing live user clickstream events via the **Databricks Zerobus Ingest Python gRPC SDK** (`zerobus.sdk`). To avoid pre-materializing 50,000,000 Python objects in driver memory, the producer executes **`1,000` chunked Markov-chain rounds of `10,000` batches (`50,000` events/round = `10,000,000` batches / `50,000,000` events total)** with `0ms` idle sleep (`traffic_producer_batch_delay_ms = 0`), **`500`-event wire chunk coalescing** (`ingest_records_offset`), 1 durable flush per round (`traffic_producer_flush_every_batches = 10000`), and **automatic 30-minute gRPC stream rotation** (`ZEROBUS_STREAM_MAX_AGE_SECONDS = 1800.0`) ahead of OAuth M2M token expiration.
+    - **Phase 2 (Paced Live Zerobus Streaming Ingest — 10,000,000 Batches / 1,000 Rounds)**: An on-demand **AWS Fleet single-node** job (`recommender_traffic_producer`, `m-fleet.xlarge`, Auto-AZ, DBR 18 LTS) and interactive Notebook producing live user clickstream events via the **Databricks Zerobus Ingest Python gRPC SDK** (`zerobus.sdk`). To avoid pre-materializing 50,000,000 Python objects in driver memory, the producer executes **`1,000` chunked Markov-chain rounds of `10,000` batches (`50,000` events/round = `10,000,000` batches / `50,000,000` events total)** with a **`5s` sleep per batch** (`traffic_producer_batch_delay_ms = 5000`), immediate per-batch dispatch and durable flush (`traffic_producer_flush_every_batches = 1`, switching automatically to `500`-event wire chunk coalescing when `batch_delay_ms = 0`), and **automatic 30-minute gRPC stream rotation** (`ZEROBUS_STREAM_MAX_AGE_SECONDS = 1800.0`) ahead of OAuth M2M token expiration.
 3. **Precomputed CSV + SHA-256 Cached Visual Image Embeddings (`SigLIP` / `OpenCLIP` / Optional AI Gateway) & Adaptive Exact/HNSW Similarity**:
-   - Avoids leaving a GPU Model Serving endpoint running 24/7 by loading precomputed 768-D 1D image vectors (`assets/product_image_embeddings.csv`, or running **`google/siglip-base-patch16-224`** pinned to Hugging Face commit revision `7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed`, UC Volume-staged offline weights with `local_files_only=True`, `open_clip` `ViT-B-32`, or an optional **Databricks AI Gateway External Model** with bounded retry/backoff and concurrency) inside a lightweight **single-node `m5d.xlarge` batch task** (`compute_visual_embeddings`) for **$<\$0.02$ per full catalog run and $\$0.00$/month idle**.
+    - Avoids leaving a GPU Model Serving endpoint running 24/7 by loading precomputed 768-D 1D image vectors (`assets/product_image_embeddings.csv`, or running **`google/siglip-base-patch16-224`** pinned to Hugging Face commit revision `7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed`, UC Volume-staged offline weights with `local_files_only=True`, `open_clip` `ViT-B-32`, or an optional **Databricks AI Gateway External Model** with bounded retry/backoff and concurrency) inside a lightweight **single-node AWS Fleet `md-fleet.xlarge` (Auto-AZ) batch task** (`compute_visual_embeddings`) for **$<\$0.02$ per full catalog run and $\$0.00$/month idle**.
    - Persists L2-normalized 1D vectors in `<catalog>.ml_features.product_image_embeddings` keyed by `(product_id, image_sha256, model_name)` so unchanged catalogs require **0 seconds of vision inference**. Writes `product_visual_similarity` **before** `product_image_embeddings` after materializing merged vectors so any mid-run failure self-heals idempotently on retry without `overwriteSchema` clobbering Liquid Clustering.
    - Computes top-30 visual nearest neighbors (`<catalog>.ml_features.product_visual_similarity`) via an adaptive engine: **exact inner product (`faiss.IndexFlatIP` / NumPy `E @ E.T`)** for $N < 50{,}000$ (`<2 ms` and 100% recall on 360 SKUs), automatically switching to **`faiss.IndexHNSWFlat`** for $N \ge 50{,}000$ (or $O(N)$ `np.partition`-based chunked exact inner product when FAISS is not installed).
    - Feeds `visual_cosine_sim` as **Feature #15** (time-invariant across all temporal folds) into Stage 2 `LGBMRanker`, logs `visual_pairs_available` and `visual_similarity_enabled` to MLflow, and augments sparse/zero-click **cold-start products** (`<5` behavioral pairs) with visual Tier-1 candidates.
@@ -39,10 +39,10 @@ This document specifies the current, production-hardened end-to-end architecture
    - **Behavioral Points & Bounded Exponential Time Decay**: Weights user interactions by intent intensity (`PRODUCT_PURCHASED = 100`, `PRODUCT_PURCHASE_STARTED = 80`, `PRODUCT_ADDED_TO_CART = 50`, `PRODUCT_ADD_TO_WISHLIST = 35`, `PRODUCT_CLICK = 15`, `PRODUCT_SEARCH = 5`) multiplied by an exponential half-life decay with a hard minimum floor ($\lambda = 0.08$, floor $w_{\min} = 0.10$) so older preferences never vanish completely.
    - **Two-Stage Candidate Generation & Leak-Free Point-in-Time Learning-to-Rank**:
      - *Stage 1 (PySpark Functional Co-Occurrence, Visual Cold-Start Augmentation & Cosine/Lift Similarity)*: Computes decay-weighted Item-to-Item (`product_to_product_similarity` + pre-packed 1:1 `product_to_product_top30_packed` via a single-pass `full_outer` join), Subcategory-to-Subcategory (`subcategory_to_subcategory_similarity`), Category-to-Category (`category_to_category_similarity`), and Time-Decayed Bestsellers (`category_subcategory_bestsellers`).
-     - *Stage 2 (MLflow 3 + Spark-Distributed Optuna + 15-Feature `LGBMRanker` LambdaRank)*: Executed on **Serverless Environment v2 (`STANDARD`)**, trained across **three disjoint `[Feature Window -> Future Label Window]` temporal folds** (eliminating in-window co-occurrence leakage), optimizing `val_ndcg@10`, logged with `mlflow.pyfunc` + LightGBM Booster, `ModelSignature`, `TreeSHAP` explainability artifacts, `visual_pairs_available` telemetry, Unity Catalog OpenTelemetry traces (`@mlflow.trace`), and governed via `@Champion` / `@Challenger` aliases in `<catalog>.ml_models.lgbm_product_similarity_ranker`.
-5. **Serverless Structured Streaming `transformWithState` & Native Lakebase Postgres 17 Sink**:
-   - **Lakeflow Spark Declarative Pipelines (`pyspark.pipelines as dp`, Single-Node `m5d.xlarge`)**: Deduplicates `event_id` within a 10-minute watermark (`silver.cleaned_user_events`), routes malformed records to a dead-letter quarantine table (`silver.quarantined_user_events`), and maintains `silver.user_initial_state_seed` for 90-day exclusions and historical timelines.
-   - **Serverless Structured Streaming (`transformWithStateInPandas` on Serverless Environment v5 `STANDARD`)**: Runs a **warm `Trigger.AvailableNow()` snapshot-refresh loop** (`_run_warm_available_now_loop`) with RocksDB state store (`RocksDBStateStoreProvider`) and changelog checkpointing (`/Volumes/<catalog>/silver/streaming_checkpoints/realtime_carousel_v3_native`). Performs a **1:1 shuffle-lean stream-static join** with `dim_products` and `product_to_product_top30_packed`, hot-reloads compact fallback/bestseller tables every 5–10 minutes without restarts, enforces stateful per-user exclusion rules (**exclude last 30m interactions, active cart/wishlist items with 30d TTL, and last 90d purchases**), executes the **4-tier fallback cascade** (`P2P_LGBM -> SUBCAT_SIM_BESTSELLER -> CAT_SIM_BESTSELLER -> DEMOGRAPHIC_GLOBAL_BESTSELLER`), computes per-item **rank deltas (`NEW`, `▲+k`, `▼-k`)** and monotonic `carousel_version`, and writes directly to the **native Databricks Lakebase Structured Streaming sink (`format("postgresql")`)** (with automatic `psycopg3` `foreachBatch` fallback support).
+      - *Stage 2 (MLflow 3 + Spark-Distributed Optuna + 15-Feature `LGBMRanker` LambdaRank)*: Executed on a **multi-node AWS Fleet cluster (`md-fleet.xlarge`, 2 `SPOT_WITH_FALLBACK` workers + On-Demand driver, Auto-AZ, DBR 18 LTS)**, trained across **three disjoint `[Feature Window -> Future Label Window]` temporal folds** (eliminating in-window co-occurrence leakage), optimizing `val_ndcg@10`, logged with `mlflow.pyfunc` + LightGBM Booster, `ModelSignature`, `TreeSHAP` explainability artifacts, `visual_pairs_available` telemetry, Unity Catalog OpenTelemetry traces (`@mlflow.trace`), and governed via `@Champion` / `@Challenger` aliases in `<catalog>.ml_models.lgbm_product_similarity_ranker`.
+5. **Classic AWS Fleet Structured Streaming `transformWithState` & Native Lakebase Postgres 17 Sink**:
+    - **Lakeflow Spark Declarative Pipelines (`pyspark.pipelines as dp`, Single-Node `md-fleet.xlarge`, Auto-AZ)**: Deduplicates `event_id` within a 10-minute watermark (`silver.cleaned_user_events`), routes malformed records to a dead-letter quarantine table (`silver.quarantined_user_events`), and maintains `silver.user_initial_state_seed` for 90-day exclusions and historical timelines.
+    - **Classic AWS Fleet Structured Streaming (`transformWithStateInPandas` on DBR 18 LTS, `md-fleet.xlarge` driver + fixed `rd-fleet.xlarge` NVMe worker, Auto-AZ)**: Runs a warm **`Trigger.AvailableNow()`** polling loop by default (with optional `--trigger-mode processing_time`) with RocksDB state store (`RocksDBStateStoreProvider`) and changelog checkpointing (`/Volumes/<catalog>/silver/streaming_checkpoints/realtime_carousel_v3_native`, `spark.sql.shuffle.partitions = 8`). Performs a **1:1 shuffle-lean stream-static join** with `dim_products` and `product_to_product_top30_packed`, hot-reloads compact fallback/bestseller tables every 5–10 minutes without restarts, enforces stateful per-user exclusion rules (**exclude last 30m interactions, active cart/wishlist items with 30d TTL, and last 90d purchases**), executes the **4-tier fallback cascade** (`P2P_LGBM -> SUBCAT_SIM_BESTSELLER -> CAT_SIM_BESTSELLER -> DEMOGRAPHIC_GLOBAL_BESTSELLER`), computes per-item **rank deltas (`NEW`, `▲+k`, `▼-k`)** and monotonic `carousel_version`, and writes directly to the **native Databricks Lakebase Structured Streaming sink (`format("postgresql")`)** over spoke VPC port `5432` (with optional `psycopg3` `foreachBatch` fallback).
    - **Warm-Seeded Day-Zero Experience & Postgres 17 Public Reader Grants**: Batch warm-seeds Lakebase (`public.user_realtime_recommendations`, `public.user_recent_events_20`, `public.dim_products_online`, `public.dim_users_online`) for **all 2,000 users** during `train_similarity_and_ranker` and applies `GRANT SELECT ON TABLE ... TO PUBLIC` so the workspace-private Databricks App can query serving tables immediately.
 6. **Private Workspace-Only Databricks Apps Real-Time WebUI (Production Gunicorn + Dash + `psycopg` v3 Pool)**:
    - Strictly private to **authenticated Databricks workspace users** (gated by Databricks SSO/OAuth proxy, explicit `CAN_USE` workspace group ACLs, and fail-closed `before_request` header verification), served via multi-worker **Gunicorn (`gunicorn app:server -w 2 --threads 4 -b 0.0.0.0:8000`)**.
@@ -57,13 +57,13 @@ This document specifies the current, production-hardened end-to-end architecture
 flowchart TB
     subgraph Ingest["1. Historical Batch Seed, AI Image Prep & High-Throughput Zerobus gRPC Ingestion"]
         SIM["Realistic Markov Session Simulator<br/>(Demographics, Style Personas, Complementary Cross-Shop)"]
-        BATCH_SEED["30-Day + 90-Day Purchase Backfill (PySpark)<br/>(~2.0M Events | Single-Node m5d.xlarge)"]
-        ZB_PROD["On-Demand Live Traffic Producer (Serverless Standard)<br/>(1,000 Rounds x 10k Batches = 10M Batches / 50M Events<br/>500-Event Chunks | 0ms Sleep | 30m OAuth Rotation)"]
+        BATCH_SEED["30-Day + 90-Day Purchase Backfill (PySpark)<br/>(~2.0M Events | Single-Node md-fleet.xlarge Auto-AZ)"]
+        ZB_PROD["On-Demand Live Traffic Producer (m-fleet.xlarge Auto-AZ)<br/>(1,000 Rounds x 10k Batches = 10M Batches / 50M Events<br/>5s Sleep/Batch | Per-Batch Flush | 30m OAuth Rotation)"]
         IMG_PIPE["Gemini 3x3 Studio Grids (40 Contact Sheets)<br/>-> Pillow Slicer (360 x 256x256 WebP + SVG Fallback)"]
         VOL_IMG["UC Managed Volume: product_images<br/>(/Volumes/&lt;catalog&gt;/gold/product_images/*.webp)"]
     end
 
-    subgraph BronzeSilver["2. Unity Catalog Medallion Storage & Lakeflow SDP (Single-Node m5d.xlarge)"]
+    subgraph BronzeSilver["2. Unity Catalog Medallion Storage & Lakeflow SDP (Single-Node md-fleet.xlarge Auto-AZ)"]
         RAW_EVT["&lt;catalog&gt;.bronze.raw_user_events<br/>(Managed Delta | CLUSTER BY (event_date, user_id))"]
         DIM_PROD["&lt;catalog&gt;.gold.dim_products<br/>(360 SKUs | Brand, Price & Price Category, Gender/Age, Short Desc, Image URI)"]
         DIM_USER["&lt;catalog&gt;.gold.dim_users<br/>(2,000 Users | Gender, Age Group, Life Stage, Style Persona)"]
@@ -73,16 +73,16 @@ flowchart TB
     end
 
     subgraph MLflowBatch["3. Visual Embeddings, MLflow 3 Batch Similarity, LGBMRanker & Lakebase Warm-Seed"]
-        VIS_EMB["Precomputed CSV / SHA-256 Cached SigLIP Embeddings (768-D)<br/>+ Adaptive FAISS Exact/HNSW Similarity (m5d.xlarge)<br/>-> product_visual_similarity (1st) & product_image_embeddings (2nd)"]
+        VIS_EMB["Precomputed CSV / SHA-256 Cached SigLIP Embeddings (768-D)<br/>+ Adaptive FAISS Exact/HNSW Similarity (md-fleet.xlarge Auto-AZ)<br/>-> product_visual_similarity (1st) & product_image_embeddings (2nd)"]
         DECAY["Point & Time-Decay Scoring Engine<br/>(Purchase=100..Search=5 | Exp Half-Life Decay + 0.10 Floor)"]
         COOC["PySpark Single-Pass Co-Occurrence, Cold-Start Visual Blend & Cosine/Lift Matrix<br/>(Disjoint Sliding Feature -> Future Label Folds)"]
-        LGBM["Serverless Env v2 (STANDARD): Spark Optuna + MLflow 3 15-Feature LGBMRanker<br/>(Optimizing NDCG@10 | TreeSHAP | visual_pairs_available | UC OTel Traces | @Champion)"]
+        LGBM["AWS Fleet (md-fleet.xlarge 2w Auto-AZ): Spark Optuna + MLflow 3 15-Feature LGBMRanker<br/>(Optimizing NDCG@10 | TreeSHAP | visual_pairs_available | UC OTel Traces | @Champion)"]
         SIM_P2P["&lt;catalog&gt;.ml_features.product_to_product_similarity<br/>& product_to_product_top30_packed (1:1 ARRAY&lt;STRUCT&gt; w/ Brand, Price Tier, Gender/Age)"]
         SIM_FALLBACK["subcategory_to_subcategory_similarity,<br/>category_to_category_similarity & category_subcategory_bestsellers"]
         WARM_SEED["Batch Lakebase Warm-Seeder (All 2,000 Users)<br/>(Creates Tables/Grants + Populates Top-10 Carousels, Recent Events & Online Dims)"]
     end
 
-    subgraph StreamEngine["4. Real-Time Stateful Recommender (Serverless Env v5 STANDARD + RocksDB Changelog)"]
+    subgraph StreamEngine["4. Real-Time Stateful Recommender (DBR 18 LTS rd-fleet.xlarge Auto-AZ + RocksDB Changelog)"]
         STREAM_JOIN["1:1 Stream-Static Enriched Event Join<br/>(withWatermark 10m + dim_products + P2P Top-30 Packed Array)"]
         TWS["Warm Trigger.AvailableNow() Loop + transformWithStateInPandas<br/>• initialState Hydration from user_initial_state_seed<br/>• 5m-10m TTL Hot-Reload Cache for Subcat / Cat / Bestsellers<br/>• MapState: 30m Recent TTL + 30d Cart/Wishlist + 90d Purchases<br/>• ValueState: Last-20 Events + Previous Carousel Rank Map (Diff)<br/>• 4-Tier Cascade Deduplicated Top-10 Carousel + Rank Deltas"]
     end
@@ -127,19 +127,19 @@ flowchart TB
 ## 3. AWS Compute, Runtime & FinOps Scale-to-Zero Responsibility Matrix
 
 > [!IMPORTANT]
-> **Python Runtime Compatibility Across Serverless, Classic Single-Node & Databricks Apps (`requires-python = ">=3.11"`)**:
-> Databricks Apps runs **Python 3.11**, and Databricks Serverless Environment v2/v5 & DBR 16.4 LTS run **Python 3.11–3.12**. `pyproject.toml` declares `requires-python = ">=3.11"` so wheel artifacts built in CI/CD install cleanly across local dev, Serverless Jobs, DBR 16.4 LTS clusters, and Databricks Apps.
+> **Python Runtime Compatibility Across Classic AWS Fleet Clusters & Databricks Apps (`requires-python = ">=3.11"`)**:
+> Databricks Apps runs **Python 3.11**, and **Databricks Runtime 18 LTS (`18.x-scala2.13`)** runs **Python 3.12.3** (Apache Spark 4.1.0). `pyproject.toml` declares `requires-python = ">=3.11"` so wheel artifacts built in CI/CD install cleanly across local dev, DBR 18 LTS AWS Fleet clusters, and Databricks Apps.
 
 | Subsystem / Workload | Databricks AWS Compute & FinOps Profile | Rationale & Technical Justification |
 | :--- | :--- | :--- |
 | **Unity Catalog Storage (`data_engineering_dev` / `recommender_<target>`)** | **AWS S3 External Managed Location** (`MANAGED LOCATION 's3://...'`) | **Required by Zerobus Ingest**: Zerobus cannot write to default serverless workspace storage; the target catalog must use an explicit customer-managed S3 storage root and IAM Storage Credential. |
 | **Product Studio Thumbnails (360 × `256×256` WebP)** | **Gemini Image Generation (40 × 3×3 Grids) + Local Pillow Slicer $\rightarrow$ Bundled Assets Sync to UC Volume** | Zero extra paid API billing (~4–5 MB synced to `/Volumes/<catalog>/gold/product_images/`), grounded in each SKU's `brand`, `price_category`, `unit_price_usd`, `target_gender`, `target_age_group`, and `product_description`, backed by deterministic Pillow/SVG fallback. |
-| **1-Month Historical Backfill & Catalog Bootstrap (`bootstrap_catalog_and_backfill`)** | **Single-Node AWS Classic Job Cluster (`m5d.xlarge`, DBR 16.4 LTS, `num_workers: 0`, `max_retries: 0`)** | Fast local NVMe disk for provisioning UC schemas/tables, syncing 360 thumbnails to the Managed Volume, applying Service Principal grants, and backfilling ~2.0M historical events into `bronze.raw_user_events`. |
-| **Bronze-to-Silver Cleansing, Quarantine & Initial State Views (`recommender_silver_events_sdp`)** | **Lakeflow Spark Declarative Pipeline (`PRO`, Triggered Batch, Single-Node `m5d.xlarge`, `photon: false`)** | Uses `pyspark.pipelines as dp` (`@dp.table`, `@dp.materialized_view`) with `dropDuplicatesWithinWatermark`, malformed-event quarantine (`quarantined_user_events`), and 90-day initial state aggregation (`user_initial_state_seed`). |
-| **Visual Product Embeddings & Similarity (`compute_visual_embeddings`)** | **Single-Node AWS Classic Job Cluster (`m5d.xlarge`, DBR 16.4 LTS, `num_workers: 0`)** | Loads precomputed 768-D SigLIP embeddings CSV (`assets/product_image_embeddings.csv`) or runs `google/siglip-base-patch16-224` (pinned to HF revision `7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed`) with `image_sha256` caching (**0 s vision inference** on unchanged catalogs) and adaptive `FAISS IndexFlatIP` / `IndexHNSWFlat` similarity (`<2 ms` exact cosine). Avoids 24/7 GPU Model Serving costs ($\$200\text{--}\$500+$/month). |
-| **Batch Similarity + Optuna `LGBMRanker` + Lakebase Warm-Seed (`train_similarity_and_ranker`)** | **Databricks Serverless Job (Environment v2, `performance_target: STANDARD`, `max_retries: 0`)** | Ephemeral serverless scaling for single-pass PySpark co-occurrence joins, visual cold-start augmentation, `mapInPandas` parallel Optuna HPO trials, TreeSHAP plotting, UC `@Champion` promotion, Lakebase DDL/grant provisioning, and initial 2,000-user Lakebase warm-seeding. |
-| **Live Event Ingestion (`recommender_traffic_producer`)** | **Databricks Serverless Job (Environment v2, `performance_target: STANDARD`) $\rightarrow$ Databricks Zerobus Ingest gRPC** | Streams **`1,000` rounds × `10,000` batches (`10,000,000` batches / `50,000,000` events)** with `500`-event wire chunk coalescing, `0ms` idle sleep, 1 flush per round, and 30m OAuth stream rotation directly into Unity Catalog Delta with `~150ms` durability ack and zero message brokers. |
-| **Real-Time Stateful Carousel Streaming (`recommender_realtime_carousel_stream`)** | **Databricks Serverless Job (Environment v5, `performance_target: STANDARD`, `pause_status: PAUSED` in `dev`)** | Runs `transformWithStateInPandas` with **RocksDB + Changelog Checkpointing** inside a warm `Trigger.AvailableNow()` Delta snapshot-refresh loop, writing directly to the **native Databricks Lakebase Structured Streaming sink (`format="postgresql"`)**. Defaults to `PAUSED` in `dev` for $\$0$ idle cost when not actively testing. |
+| **1-Month Historical Backfill & Catalog Bootstrap (`bootstrap_catalog_and_backfill`)** | **Single-Node AWS Fleet Job Cluster (`md-fleet.xlarge`, DBR 18 LTS, `num_workers: 0`, `ON_DEMAND`, `zone_id: "auto"`, `max_retries: 0`)** | Fast local NVMe disk (`m6id/m5d/m6idn/m5dn` fleet) with Auto-AZ placement for provisioning UC schemas/tables, syncing 360 thumbnails to the Managed Volume, applying Service Principal grants, and backfilling ~2.0M historical events into `bronze.raw_user_events`. |
+| **Bronze-to-Silver Cleansing, Quarantine & Initial State Views (`recommender_silver_events_sdp`)** | **Lakeflow Spark Declarative Pipeline (`PRO`, Triggered Batch, Single-Node `md-fleet.xlarge`, `ON_DEMAND`, `zone_id: "auto"`, `photon: false`)** | Uses `pyspark.pipelines as dp` (`@dp.table`, `@dp.materialized_view`) with `dropDuplicatesWithinWatermark`, malformed-event quarantine (`quarantined_user_events`), and 90-day initial state aggregation (`user_initial_state_seed`). |
+| **Visual Product Embeddings & Similarity (`compute_visual_embeddings`)** | **Single-Node AWS Fleet Job Cluster (`md-fleet.xlarge`, DBR 18 LTS, `num_workers: 0`, `ON_DEMAND`, `zone_id: "auto"`)** | Loads precomputed 768-D SigLIP embeddings CSV (`assets/product_image_embeddings.csv`) or runs `google/siglip-base-patch16-224` (pinned to HF revision `7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed`) with `image_sha256` caching (**0 s vision inference** on unchanged catalogs) and adaptive `FAISS IndexFlatIP` / `IndexHNSWFlat` similarity (`<2 ms` exact cosine). Avoids 24/7 GPU Model Serving costs ($\$200\text{--}\$500+$/month). |
+| **Batch Similarity + Optuna `LGBMRanker` + Lakebase Warm-Seed (`train_similarity_and_ranker`)** | **Multi-Node AWS Fleet Job Cluster (`md-fleet.xlarge` driver + 2 × `md-fleet.xlarge` workers, DBR 18 LTS, `first_on_demand: 1`, `SPOT_WITH_FALLBACK`, `zone_id: "auto"`, `max_retries: 0`)** | Right-sized 8-core worker fleet for single-pass PySpark co-occurrence joins, visual cold-start augmentation, `mapInPandas` parallel Optuna HPO trials (`spark_parallelism: 4`), TreeSHAP plotting, UC `@Champion` promotion, Lakebase DDL/grant provisioning, and initial 2,000-user Lakebase warm-seeding over spoke VPC port `5432`. |
+| **Live Event Ingestion (`recommender_traffic_producer`)** | **Single-Node AWS Fleet Job Cluster (`m-fleet.xlarge`, DBR 18 LTS, `num_workers: 0`, `ON_DEMAND`, `zone_id: "auto"`) $\rightarrow$ Databricks Zerobus Ingest gRPC** | Lightweight non-NVMe general-purpose fleet (`m6i/m5/m6in/m5n`) streaming **`1,000` rounds × `10,000` batches (`10,000,000` batches / `50,000,000` events)** with `500`-event wire chunk coalescing, `0ms` idle sleep, 1 flush per round, and 30m OAuth stream rotation directly into Unity Catalog Delta with `~150ms` durability ack and zero message brokers. |
+| **Real-Time Stateful Carousel Streaming (`recommender_realtime_carousel_stream`)** | **Fixed-Size AWS Fleet Job Cluster (`md-fleet.xlarge` On-Demand driver + 1 × `rd-fleet.xlarge` NVMe worker, DBR 18 LTS, `zone_id: "auto"`, `pause_status: PAUSED` in `dev`)** | Runs warm `transformWithStateInPandas` (`Trigger.AvailableNow()` by default, `spark.sql.shuffle.partitions = 8`) with **RocksDB + Changelog Checkpointing** on local NVMe (`r6id/r5d/r6idn/r5dn`), writing directly to the **native Databricks Lakebase Structured Streaming sink (`format="postgresql"`)** over spoke VPC port `5432`. Defaults to `PAUSED` in `dev` (`SPOT_WITH_FALLBACK` in `dev`, `ON_DEMAND` in `staging`/`prod`). |
 | **Online Serving Store (`recommender-oltp-<target>`)** | **Databricks Lakebase Postgres 17 (Serverless Autoscaling Tier, `1 CU`, `suspend_timeout_duration: "300s"`)** | Serverless Postgres 17 (`min_cu: 1, max_cu: 1`) that **automatically suspends to zero after 5 minutes (`300s`) of inactivity**, serving sub-10ms queries with `updated_at DESC` indexing and `GRANT SELECT ON TABLE ... TO PUBLIC`. |
 | **Operational WebUI (`recommender-webui-<target>`)** | **Databricks Apps (Serverless Runtime — Workspace-Private Only)** | Managed serverless container (2 vCPU, 6 GB RAM) behind Databricks Workspace OAuth 2.0 / SSO proxy, running multi-worker **Gunicorn** (`gunicorn app:server -w 2 --threads 4 -b 0.0.0.0:8000`) with `psycopg[binary,pool]>=3.2` and `valueFrom: "database"`. |
 
@@ -421,7 +421,7 @@ All tables are engineered via pure functional PySpark (`Tier 1 Column -> Column`
    - Macro department affinity matrix $(c_a \rightarrow c_b)$ guarded by `target_gender` and `target_age_group` compatibility.
 
 ### 7.4 Stage 2: Leak-Free Sliding Point-in-Time `LGBMRanker` + MLflow 3 Governance
-Stage 2 trains a **LightGBM LambdaRank (`lightgbm.LGBMRanker`, `objective="lambdarank"`, `metric="ndcg"`)** model on **Serverless Environment v2 (`STANDARD`)**:
+Stage 2 trains a **LightGBM LambdaRank (`lightgbm.LGBMRanker`, `objective="lambdarank"`, `metric="ndcg"`)** model on a **multi-node AWS Fleet cluster (`md-fleet.xlarge`, 2 `SPOT_WITH_FALLBACK` workers + On-Demand driver, Auto-AZ, DBR 18 LTS)**:
 
 - **Three Disjoint `[Feature Window -> Future Label Window]` Temporal Folds (Zero In-Window Leakage)**:
   To prevent co-occurrence features from containing the target future conversions they are trying to predict, features and graded relevance labels (`0..4`) are computed across strictly separated chronological windows:
@@ -444,21 +444,21 @@ Stage 2 trains a **LightGBM LambdaRank (`lightgbm.LGBMRanker`, `objective="lambd
 
 ## 8. Real-Time Streaming Recommender Engine (`transformWithStateInPandas` $\rightarrow$ Native Lakebase Sink)
 
-### 8.1 Shuffle-Lean Streaming Topology, Warm `AvailableNow` Loop & 4-Tier Cascade
+### 8.1 Shuffle-Lean Streaming Topology, Continuous Micro-Batching & 4-Tier Cascade
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant ZB as Zerobus gRPC / Bronze Delta
     participant SJ as 1:1 Stream-Static Join (Delta Snapshot)
-    participant TWS as RocksDB StatefulProcessor (Serverless Env v5)
+    participant TWS as RocksDB StatefulProcessor (DBR 18 LTS rd-fleet.xlarge)
     participant LB as Lakebase Postgres 17 (recommender-oltp-<target>)
     participant UI as Private Databricks App (Gunicorn + Dash)
 
     Note over TWS,LB: Startup / Batch Warm-Seed: Lakebase pre-seeded for all 2,000 users (+ GRANT SELECT TO PUBLIC)<br/>& RocksDB pre-hydrated via transformWithStateInPandas(initialState=user_initial_state_seed)
     UI-->>ZB: Optional Dev 'Trigger Test Event' (Click/Cart/Purchase via Zerobus)
     ZB->>SJ: New Event Commit in bronze.raw_user_events (event_id, user_id, product_id, event_type, event_timestamp_ms)
-    Note over TWS,SJ: Warm AvailableNow Watchdog detects new Delta version on bronze.raw_user_events
+    Note over TWS,SJ: Warm Trigger.AvailableNow() watchdog detects new Delta version on bronze.raw_user_events
     SJ->>SJ: Convert timestamp_millis + Watermark (10m)<br/>1:1 Join dim_products + product_to_product_top30_packed
     SJ->>TWS: Route single compact enriched row by groupBy("user_id")
     Note over TWS: • Dedup event_id against Last-20 Ring Buffer<br/>• Refresh TTL worker cache (Subcat/Cat/Bestsellers)<br/>• Update RocksDB MapStates: 30m Recent, 30d Cart/Wishlist, 90d Purchased
@@ -469,11 +469,11 @@ sequenceDiagram
     LB-->>UI: Return Changed Users Only -> Pulse Highlight + Render NEW / ▲+k / ▼-k Badges
 ```
 
-### 8.2 Serverless `transformWithStateInPandas` Engineering & RocksDB Tuning
-1. **Warm Serverless `Trigger.AvailableNow()` Polling Loop (`_run_warm_available_now_loop`)**:
-   - Executed on **Databricks Serverless Environment v5 (`performance_target: STANDARD`)** with `spark.sql.streaming.noDataMicroBatches.enabled = false`.
-   - Instead of spinning up a new cold JVM/container per batch, a single warm Serverless session monitors `DESCRIBE HISTORY <catalog>.bronze.raw_user_events LIMIT 1` and launches bounded `trigger(availableNow=True)` micro-batch cycles whenever new Zerobus Delta commits arrive (with an empty-batch watchdog `RecommenderStreamingMetricsListener` that cleanly refreshes the Delta snapshot after 2 consecutive `input_rows == 0` ticks).
-   - Also supports `--trigger-mode processing_time` (`2 seconds`) when run on continuous classic compute.
+### 8.2 Classic AWS Fleet `transformWithStateInPandas` Engineering & RocksDB Tuning
+1. **Default Warm `Trigger.AvailableNow()` Polling Loop (`_run_warm_available_now_loop`) on Fixed AWS Fleet Compute (DBR 18 LTS)**:
+   - Executed on **Databricks Runtime 18 LTS (`18.x-scala2.13`)** using an On-Demand `md-fleet.xlarge` driver and a fixed `rd-fleet.xlarge` (32 GB RAM, 4 vCPU, local NVMe) worker with `aws_attributes.zone_id: "auto"` (no cluster autoscaling to prevent RocksDB state-store partition reassignment stalls) and `spark.sql.shuffle.partitions = 8`.
+   - Uses `.trigger(availableNow=True)` by default (`--trigger-mode available_now`, with `spark.sql.streaming.noDataMicroBatches.enabled = false` and `RecommenderStreamingMetricsListener` empty-batch watchdog), monitoring `DESCRIBE HISTORY <catalog>.bronze.raw_user_events LIMIT 1` and writing directly to the **native Databricks Lakebase Structured Streaming sink (`format="postgresql"`)** over spoke VPC port `5432`.
+   - Retains `--trigger-mode processing_time` (`Trigger.ProcessingTime("2 seconds")`) as an optional CLI override for continuous micro-batch execution.
 2. **1:1 Shuffle-Lean Enrichment + Zero-Restart Hot-Reloading**:
    - Joining only `dim_products` and `product_to_product_top30_packed` (`1 row per product_id`) before `groupBy("user_id")` guarantees **zero row multiplication across the shuffle** and automatically picks up newly committed Delta snapshots of `product_to_product_top30_packed`.
    - Inside `UserRecommenderStatefulProcessor`, a lightweight worker-level cache reloads the 360-row `category_subcategory_bestsellers`, `subcategory_to_subcategory_similarity`, and `category_to_category_similarity` lookup tables every **5–10 minutes**, enabling daily batch `@Champion` promotions with **zero streaming restarts**.
@@ -602,12 +602,12 @@ Access to the Databricks App is **strictly private to authenticated Databricks w
 GitHub Actions automation lives in [`.github/workflows/`](.github/workflows/README.md) and targets **strictly the `dev` environment**:
 
 1. **Stage 1 — Pre-Commit, Static Analysis, Complexity & Secret Scanning ([`dpl-01-precommit.yml`](.github/workflows/dpl-01-precommit.yml))**:
-   - Executes `ruff check`, `ruff format --check`, `mypy` strict type checking, `bandit`, `detect-secrets` against `.secrets.baseline`, and `scripts/check_function_complexity.py` (enforcing AST function length $\le 70$ lines and cyclomatic complexity $< 10$).
+   - Executes `ruff check` (`C901` CC $< 10$, `PLR0911`–`PLR0915` $\le 5$ args / $\le 50$ statements), `complexipy` (cognitive complexity $\le 15$), Pylint `C0302` ($\le 1,000$ module lines), `black`, `mypy` strict type checking, `bandit`, and `detect-secrets` against `.secrets.baseline`.
 2. **Stage 2 — Parallel PySpark, MLflow, Streaming & WebUI Test Suite ([`dpl-02-test.yml`](.github/workflows/dpl-02-test.yml))**:
    - Provisions Eclipse Temurin **JDK 17** and executes `uv run pytest -v -n 4 --dist=loadgroup` across the 1:1 mirrored `tests/` suite with $\ge 85\%$ branch coverage enforcement.
-3. **Stage 3 — Bundle Validation (`dry_run`) & Gated `dev` Deployment ([`dpl-03-deploy.yml`](.github/workflows/dpl-03-deploy.yml), orchestrated by [`deploy-dev.yml`](.github/workflows/deploy-dev.yml))**:
-   - Pull requests and feature branches run `action_type: dry_run` (`databricks bundle validate --target dev`).
-   - Pushes to `main` (or manual `workflow_dispatch`) deploy the wheel, Lakebase Postgres 17 project, UC Volumes, Lakeflow SDP, all 4 jobs, and the Databricks App to `dev` using OAuth M2M Service Principal credentials injected from GitHub Environment Secrets (`DATABRICKS_HOST`, `DATABRICKS_CLIENT_ID`, `DATABRICKS_CLIENT_SECRET`).
+3. **Stage 3 — Gated `dev` Bundle Validation & Deployment on `main` Only ([`dpl-03-deploy.yml`](.github/workflows/dpl-03-deploy.yml), orchestrated by [`deploy-dev.yml`](.github/workflows/deploy-dev.yml))**:
+   - Feature branches and pull requests execute only Stage 1 (pre-commit) and Stage 2 (unit tests) without requiring Databricks environment secrets.
+   - Pushes to `main` (or manual `workflow_dispatch` on `main` with `auto_deploy: true`) validate and deploy the wheel, Lakebase Postgres 17 project, UC Volumes, Lakeflow SDP, all 4 jobs, and the Databricks App to `dev` using OAuth M2M Service Principal credentials injected from GitHub Environment Secrets (`DATABRICKS_HOST`, `DATABRICKS_CLIENT_ID`, `DATABRICKS_CLIENT_SECRET`).
 
 ---
 
@@ -618,7 +618,7 @@ GitHub Actions automation lives in [`.github/workflows/`](.github/workflows/READ
 3. **Disjoint Sliding Point-in-Time `LGBMRanker` Splits**: Eliminates in-window co-occurrence target leakage across Train, Validation, and Holdout Test ranking folds, with `visual_pairs_available` and `visual_similarity_enabled` logged to MLflow.
 4. **1:1 Packed Array Stream-Static Join + Single-Pass Candidate Join + TTL Hot-Reload**: Prevents 50× shuffle row explosion prior to `transformWithStateInPandas`, collapses candidate co-occurrence and visual augmentation into a single `full_outer` pass (no `.cache()`), and enables zero-downtime `@Champion` similarity refreshes.
 5. **Day-Zero Lakebase Warm-Seeding + `GRANT SELECT TO PUBLIC` + `transformWithStateInPandas(initialState=...)`**: Ensures all 2,000 users have populated 20-event histories, 90-day exclusions, online dimensions, and 10-item carousels immediately before live traffic starts, with out-of-the-box Postgres 17 read permissions for the managed Databricks App Service Principal.
-6. **Warm Serverless `Trigger.AvailableNow()` Loop + Native Lakebase Sink (`format="postgresql"`)**: Combines Serverless Environment v5 (`STANDARD`) cost efficiency with RocksDB state persistence and native high-throughput Lakebase upserts.
+6. **Fixed AWS Fleet DBR 18 LTS Streaming + Native Lakebase Sink (`format="postgresql"`)**: Runs warm `Trigger.AvailableNow()` by default (with optional `--trigger-mode processing_time`) on `rd-fleet.xlarge` NVMe workers with Auto-AZ placement, RocksDB changelog checkpointing, and native high-throughput Lakebase upserts over spoke VPC port `5432`.
 7. **Deterministic Server-Computed Rank Deltas (`NEW`, `▲+k`, `▼-k`) + Smart Watermark Delta Polling**: Computes rank movements once inside `StatefulProcessor` with monotonic `carousel_version`, enabling zero-flicker `1s/2s/5s` Dash polling, scroll preservation, and instant visual change highlights.
 8. **45-Minute OAuth Token Auto-Refresh (`LakebaseTokenProvider`)**: Prevents 60-minute OAuth token expiration crashes in both Spark jobs and long-lived Dash `psycopg` connection pools.
 9. **Precomputed CSV + SHA-256 Cached Visual Embeddings & Adaptive Exact/HNSW Retrieval**: Uses bundled `assets/product_image_embeddings.csv`, pinned Hugging Face revisions (`7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed`) or UC Volume-staged offline weights (`local_files_only=True`), Liquid-Clustering-safe writes (similarity-first, cache-second, materialized before overwrite, no `overwriteSchema`), and `<2 ms` exact cosine retrieval.
@@ -635,7 +635,7 @@ GitHub Actions automation lives in [`.github/workflows/`](.github/workflows/READ
 ├── .github/
 │   └── workflows/
 │       ├── README.md                            # Dev-only CI/CD pipeline documentation & secret configuration guide
-│       ├── deploy-dev.yml                       # Main CI/CD orchestrator (Pre-commit -> Pytest -> Dev Dry-Run / Deploy)
+│       ├── deploy-dev.yml                       # Main CI/CD orchestrator (Pre-commit -> Pytest on all branches; Dev Deploy on main)
 │       ├── dpl-01-precommit.yml                 # Reusable pre-commit, ruff, mypy, bandit, detect-secrets & AST complexity check
 │       ├── dpl-02-test.yml                      # Reusable JDK 17 + pytest-xdist test suite (>=85% branch coverage)
 │       └── dpl-03-deploy.yml                    # Reusable Databricks Asset Bundle validate / deploy workflow for dev
@@ -654,7 +654,6 @@ GitHub Actions automation lives in [`.github/workflows/`](.github/workflows/READ
 │   ├── 01_unity_catalog_ddls_and_grants.sql     # Reference Unity Catalog schemas, Delta tables, Volumes & least-privilege GRANTs
 │   └── 02_lakebase_postgres_ddls_and_grants.sql # Reference Lakebase Postgres 17 serving tables, indexes & PUBLIC read GRANTs
 ├── scripts/
-│   ├── check_function_complexity.py             # AST complexity/length guard (<=70 lines, CC < 10)
 │   ├── generate_catalog_prompts.py              # Generates catalog_manifest.json + 40 property-enriched Gemini 3x3 prompts
 │   ├── precompute_local_siglip_embeddings.py    # Local/Colab helper to precompute 768-D SigLIP embeddings CSV
 │   ├── provision_zerobus_secret_scope.py        # Idempotent Databricks SDK Secret Scope + OAuth ACL provisioner
@@ -705,7 +704,7 @@ GitHub Actions automation lives in [`.github/workflows/`](.github/workflows/READ
 │           ├── lakeflow_silver_events_sdp.py    # Task 2A (Lakeflow SDP): @dp.table deduped events, quarantine table & user_initial_state_seed MV
 │           ├── compute_visual_embeddings.py     # Task 2B (CLI): Load precomputed CSV / SHA-256 cached SigLIP embeddings & Exact/HNSW ANN
 │           ├── train_similarity_and_ranker.py   # Task 3 (CLI): Compute similarities, train 15-feature @Champion LGBMRanker & warm-seed Lakebase
-│           ├── run_realtime_carousel_stream.py  # Task 4 (CLI): Warm AvailableNow Serverless transformWithStateInPandas -> Native Lakebase sink
+│           ├── run_realtime_carousel_stream.py  # Task 4 (CLI): Continuous DBR 18 LTS transformWithStateInPandas -> Native Lakebase sink
 │           └── run_zerobus_traffic_producer.py  # Task 5 (CLI / Notebook entry): Stream 10M batches (1,000 x 10k rounds) via Zerobus gRPC
 ├── notebooks/
 │   └── 01_live_zerobus_traffic_producer.py      # Interactive Databricks Notebook producing live Zerobus e-commerce traffic

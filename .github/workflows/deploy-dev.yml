@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       auto_deploy:
-        description: 'Deploy bundle to dev after CI passes (requires dev environment approval if configured)'
+        description: 'Deploy bundle to dev on main after CI passes (requires dev environment approval if configured)'
         required: false
         type: boolean
         default: true
@@ -45,23 +45,13 @@ jobs:
       java_version: '17'
       min_branch_coverage: '85'
 
-  validate-dev:
-    name: Step 2a - Bundle Validate (PR / Feature Branch)
-    needs: [test]
-    if: github.ref != 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.auto_deploy == true)
-    uses: ./.github/workflows/dpl-03-deploy.yml
-    secrets: inherit  # pragma: allowlist secret
-    with:
-      target: 'dev'
-      environment: 'dev'
-      dry_run: true
-
   deploy-dev:
-    name: Step 2b - Bundle Deploy (dev)
+    name: Step 2 - Bundle Validate & Deploy (dev, main only)
     needs: [test]
     if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && inputs.auto_deploy == true)
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.auto_deploy == true))
     uses: ./.github/workflows/dpl-03-deploy.yml
     secrets: inherit  # pragma: allowlist secret
     with:

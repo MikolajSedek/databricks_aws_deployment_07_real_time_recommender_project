@@ -9,10 +9,13 @@ import pytest
 from pytest_mock import MockerFixture
 
 from src.python.modules.evaluation.uc_tracing import (
+    UcTraceMigrationConfig,
+    _ensure_experiment_parent_dir,
     configure_uc_experiment_tracing,
     is_databricks_tracking_uri,
     migrate_experiment_traces_to_uc,
     migrate_v1_uc_traces_to_v2,
+    resolve_tracing_sql_warehouse_id,
 )
 
 
@@ -75,30 +78,36 @@ def test_migrate_experiment_traces_to_uc_flows(
         r_span.set_outputs({"ok": True})
 
     outcome_replay = migrate_experiment_traces_to_uc(
-        source_experiment_name="/Shared/local_source_exp",
-        target_experiment_name="/Shared/local_target_uc_exp",
-        catalog_name="test_cat",
-        schema_name="ml_traces",
-        table_prefix="local_tgt",
+        UcTraceMigrationConfig(
+            source_experiment_name="/Shared/local_source_exp",
+            target_experiment_name="/Shared/local_target_uc_exp",
+            catalog_name="test_cat",
+            schema_name="ml_traces",
+            table_prefix="local_tgt",
+        )
     )
     assert outcome_replay.migration_method == "mlflow_trace_replay_to_uc"
     assert outcome_replay.migrated_trace_count >= 1
 
     outcome_idempotent = migrate_experiment_traces_to_uc(
-        source_experiment_name="/Shared/local_source_exp",
-        target_experiment_name="/Shared/local_target_uc_exp",
-        catalog_name="test_cat",
-        schema_name="ml_traces",
-        table_prefix="local_tgt",
+        UcTraceMigrationConfig(
+            source_experiment_name="/Shared/local_source_exp",
+            target_experiment_name="/Shared/local_target_uc_exp",
+            catalog_name="test_cat",
+            schema_name="ml_traces",
+            table_prefix="local_tgt",
+        )
     )
     assert outcome_idempotent.migration_method == "already_migrated_to_uc"
 
     outcome_missing_src = migrate_experiment_traces_to_uc(
-        source_experiment_name="/Shared/nonexistent_source_exp",
-        target_experiment_name="/Shared/local_target_uc_exp",
-        catalog_name="test_cat",
-        schema_name="ml_traces",
-        table_prefix="local_tgt",
+        UcTraceMigrationConfig(
+            source_experiment_name="/Shared/nonexistent_source_exp",
+            target_experiment_name="/Shared/local_target_uc_exp",
+            catalog_name="test_cat",
+            schema_name="ml_traces",
+            table_prefix="local_tgt",
+        )
     )
     assert outcome_missing_src.migration_method == "no_source_experiment"
 
@@ -110,12 +119,14 @@ def test_migrate_experiment_traces_to_uc_flows(
     )
     with caplog.at_level("WARNING"):
         fallback_outcome = migrate_experiment_traces_to_uc(
-            source_experiment_name="/Shared/local_source_exp",
-            target_experiment_name="/Shared/local_target_err_fallback",
-            catalog_name="test_cat",
-            schema_name="ml_traces",
-            table_prefix="err_tgt",
-            force_remigrate=True,
+            UcTraceMigrationConfig(
+                source_experiment_name="/Shared/local_source_exp",
+                target_experiment_name="/Shared/local_target_err_fallback",
+                catalog_name="test_cat",
+                schema_name="ml_traces",
+                table_prefix="err_tgt",
+                force_remigrate=True,
+            )
         )
     assert fallback_outcome.migration_method == "mlflow_trace_replay_to_uc"
     assert "databricks.migrations.migrate_traces_to_uc failed" in caplog.text
@@ -123,13 +134,15 @@ def test_migrate_experiment_traces_to_uc_flows(
     mock_dbx_mig = mocker.MagicMock()
     mock_import.return_value = mock_dbx_mig
     sdk_outcome = migrate_experiment_traces_to_uc(
-        source_experiment_name="/Shared/local_source_exp",
-        target_experiment_name="/Shared/local_target_sdk_exp",
-        catalog_name="test_cat",
-        schema_name="ml_traces",
-        table_prefix="sdk_tgt",
-        start_time_ms=1000,
-        force_remigrate=True,
+        UcTraceMigrationConfig(
+            source_experiment_name="/Shared/local_source_exp",
+            target_experiment_name="/Shared/local_target_sdk_exp",
+            catalog_name="test_cat",
+            schema_name="ml_traces",
+            table_prefix="sdk_tgt",
+            start_time_ms=1000,
+            force_remigrate=True,
+        )
     )
     assert sdk_outcome.migration_method == "databricks_migrations_sdk"
     mock_dbx_mig.run.assert_called_once()
@@ -137,3 +150,62 @@ def test_migrate_experiment_traces_to_uc_flows(
 
     mock_import.side_effect = ModuleNotFoundError("no databricks.migrations")
     assert migrate_v1_uc_traces_to_v2("cat.old_schema", "cat.ml_traces.new_pfx") == "v1_to_v2_sdk_not_installed"
+
+
+@pytest.mark.parametrize(
+    ("warehouses", "expected"),
+    [
+        (
+            [
+                SimpleNamespace(id="wh_classic", name="Classic", enable_serverless_compute=False),
+                SimpleNamespace(id="wh_starter", name="Serverless Starter Warehouse", enable_serverless_compute=True),
+            ],
+            "wh_starter",
+        ),
+        (
+            [
+                SimpleNamespace(id="wh_classic", name="Classic", enable_serverless_compute=False),
+                SimpleNamespace(id="wh_srv", name="Analytics Serverless", enable_serverless_compute=True),
+            ],
+            "wh_srv",
+        ),
+        ([SimpleNamespace(id="wh_only", name="Only", enable_serverless_compute=False)], "wh_only"),
+        ([], None),
+    ],
+    ids=["prefers_starter", "prefers_serverless", "falls_back_first", "empty_list"],
+)
+def test_resolve_tracing_sql_warehouse_id_auto_discovery(
+    warehouses: list[SimpleNamespace],
+    expected: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    """Verify SQL warehouse auto-discovery priority and explicit/env overrides."""
+    monkeypatch.delenv("MLFLOW_TRACING_SQL_WAREHOUSE_ID", raising=False)
+    fake_client = mocker.MagicMock()
+    fake_client.warehouses.list.return_value = warehouses
+    assert resolve_tracing_sql_warehouse_id(workspace_client=fake_client) == expected
+    assert resolve_tracing_sql_warehouse_id("wh_explicit", workspace_client=fake_client) == "wh_explicit"
+
+
+@pytest.mark.parametrize(
+    ("experiment_name", "expected_mkdir"),
+    [
+        ("/Shared/realtime_recommender/dev/lgbm_ranker", "/Shared/realtime_recommender/dev"),
+        ("/Shared/top_level_exp", None),
+        ("relative_local_exp", None),
+    ],
+    ids=["nested_shared_dir", "top_level_shared", "relative_name"],
+)
+def test_ensure_experiment_parent_dir(
+    experiment_name: str,
+    expected_mkdir: str | None,
+    mocker: MockerFixture,
+) -> None:
+    """Verify nested workspace folders are created via mkdirs while root/relative paths are skipped."""
+    fake_client = mocker.MagicMock()
+    _ensure_experiment_parent_dir(experiment_name, workspace_client=fake_client)
+    if expected_mkdir is None:
+        fake_client.workspace.mkdirs.assert_not_called()
+    else:
+        fake_client.workspace.mkdirs.assert_called_once_with(expected_mkdir)

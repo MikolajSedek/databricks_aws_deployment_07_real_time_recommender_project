@@ -15,7 +15,7 @@ from pyspark.sql import types as T
 from pytest_mock import MockerFixture
 
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog
-from src.python.modules.streaming.carousel_cascade import build_fallback_lookups_from_rows
+from src.python.modules.streaming.carousel_cascade import CarouselLookupTables, build_fallback_lookups_from_rows
 from src.python.modules.utils.config import PRICE_CATEGORIES, RecommenderProjectConfig
 from src.python.pipelines import (
     bootstrap_catalog_and_backfill,
@@ -220,14 +220,15 @@ def test_build_enriched_event_stream_derives_event_timestamp_and_projects_mercha
 @pytest.mark.parametrize(
     ("trigger_mode", "expected_trigger_kwargs"),
     [
-        ("processing_time", {"processingTime": "2 seconds"}),
+        (None, {"availableNow": True}),
         ("available_now", {"availableNow": True}),
+        ("processing_time", {"processingTime": "2 seconds"}),
     ],
-    ids=["classic_processing_time", "serverless_available_now"],
+    ids=["default_available_now", "explicit_available_now", "classic_processing_time"],
 )
 def test_launch_realtime_carousel_stream_configures_native_lakebase_sink(
     mocker: MockerFixture,
-    trigger_mode: str,
+    trigger_mode: str | None,
     expected_trigger_kwargs: dict[str, Any],
 ) -> None:
     """Verify launch_realtime_carousel_stream configures native format('postgresql') sink and trigger mode."""
@@ -260,16 +261,20 @@ def test_launch_realtime_carousel_stream_configures_native_lakebase_sink(
     )
 
     config = RecommenderProjectConfig(catalog="recommender_dev")
+    option_kwargs: dict[str, Any] = {
+        "lakebase_endpoint_ref": "recommender-oltp-dev.production.primary",
+        "lakebase_database": "databricks_postgres",
+        "sink_mode": "native",
+        "sink_batch_size": 500,
+        "sink_batch_interval": "100 milliseconds",
+        "trigger_seconds": 2,
+    }
+    if trigger_mode is not None:
+        option_kwargs["trigger_mode"] = trigger_mode
     result = run_realtime_carousel_stream.launch_realtime_carousel_stream(
         spark=fake_spark,
         config=config,
-        lakebase_endpoint_ref="recommender-oltp-dev.production.primary",
-        lakebase_database="databricks_postgres",
-        sink_mode="native",
-        sink_batch_size=500,
-        sink_batch_interval="100 milliseconds",
-        trigger_mode=trigger_mode,
-        trigger_seconds=2,
+        options=run_realtime_carousel_stream.CarouselStreamOptions(**option_kwargs),
     )
 
     assert result is fake_query
@@ -286,10 +291,25 @@ def test_launch_realtime_carousel_stream_configures_native_lakebase_sink(
     assert option_map["checkpointLocation"].endswith("/realtime_carousel_v2_native")
 
 
-def test_sync_product_thumbnails_to_volume_copies_studio_assets(tmp_path: Path) -> None:
-    """Verify DAB-synced studio WebP thumbnails copy directly into the target UC Volume directory."""
-    src_dir = tmp_path / "sliced_thumbnails"
-    dst_dir = tmp_path / "volume_images"
+def test_realtime_carousel_stream_defaults_to_available_now_trigger() -> None:
+    """Verify CarouselStreamOptions and Click CLI --trigger-mode both default to available_now."""
+    assert run_realtime_carousel_stream.CarouselStreamOptions().trigger_mode == "available_now"
+    trigger_opt = next(param for param in run_realtime_carousel_stream.main.params if param.name == "trigger_mode")
+    assert trigger_opt.default == "available_now"
+
+
+@pytest.mark.parametrize(
+    ("max_workers",),
+    [(1,), (4,)],
+    ids=["sequential", "multithreaded"],
+)
+def test_sync_product_thumbnails_to_volume_copies_studio_assets(
+    tmp_path: Path,
+    max_workers: int,
+) -> None:
+    """Verify DAB-synced studio WebP copies and synthesized fallback cards match across sequential and threaded runs."""
+    src_dir = tmp_path / f"sliced_thumbnails_{max_workers}"
+    dst_dir = tmp_path / f"volume_images_{max_workers}"
     src_dir.mkdir()
     (src_dir / "PRD-001.webp").write_bytes(b"RIFF-webp-1")
     (src_dir / "PRD-002.webp").write_bytes(b"RIFF-webp-2")
@@ -312,18 +332,48 @@ def test_sync_product_thumbnails_to_volume_copies_studio_assets(tmp_path: Path) 
             "subcategory": "Women_Boots",
             "unit_price_usd": 190.0,
         },
+        {
+            "product_id": "PRD-003",
+            "product_name": "Boot Three",
+            "brand": "Velaire",
+            "category": "Women_Footwear",
+            "subcategory": "Women_Boots",
+            "unit_price_usd": 210.0,
+        },
     ]
     copied_studio, fallback_written = bootstrap_catalog_and_backfill._sync_product_thumbnails_to_volume(
         products=sample_products,
         volume_dir=dst_dir,
         sliced_thumbnails_dir=src_dir,
+        max_workers=max_workers,
     )
     assert copied_studio == 2
-    assert fallback_written == 0
+    assert fallback_written == 1
     assert (dst_dir / "PRD-001.webp").read_bytes() == b"RIFF-webp-1"
     assert (dst_dir / "PRD-002.webp").read_bytes() == b"RIFF-webp-2"
+    assert (dst_dir / "PRD-003.webp").is_file()
     assert (dst_dir / "PRD-001.svg").is_file()
+    assert (dst_dir / "PRD-003.svg").is_file()
     assert not (dst_dir / "README.txt").exists()
+
+
+def test_sync_product_thumbnails_to_volume_propagates_worker_os_error(
+    tmp_path: Path,
+    mocker: MockerFixture,
+) -> None:
+    """Verify OSError raised by a thumbnail sync worker thread propagates cleanly."""
+    mocker.patch(
+        "src.python.pipelines.bootstrap_catalog_and_backfill._sync_single_product_thumbnail",
+        side_effect=OSError("simulated UC Volume FUSE error"),
+    )
+    sample_products = [{"product_id": "PRD-001"}, {"product_id": "PRD-002"}]
+    with pytest.raises(OSError, match="simulated UC Volume FUSE error"):
+        bootstrap_catalog_and_backfill._sync_product_thumbnails_to_volume(
+            products=sample_products,
+            volume_dir=tmp_path / "vol",
+            sliced_thumbnails_dir=None,
+            max_workers=2,
+        )
 
 
 def test_bootstrap_refuses_destructive_overwrite_on_non_empty_raw_events(
@@ -343,10 +393,12 @@ def test_bootstrap_refuses_destructive_overwrite_on_non_empty_raw_events(
         bootstrap_catalog_and_backfill.run_bootstrap_catalog_and_backfill(
             spark=fake_spark,
             config=config,
-            num_users=5,
-            sessions_per_user=1,
-            write_fallback_images=False,
-            force_overwrite_raw=False,
+            options=bootstrap_catalog_and_backfill.BackfillRunOptions(
+                num_users=5,
+                sessions_per_user=1,
+                write_fallback_images=False,
+                force_overwrite_raw=False,
+            ),
         )
 
 
@@ -386,10 +438,12 @@ def test_build_warm_seed_snapshots_populates_initial_version_1_carousels() -> No
                 "recent_events_20_json": "[]",
             }
         ],
-        p2p_packed_rows=[],
-        subcat_sim_lookup=subcat_l,
-        cat_sim_lookup=cat_l,
-        bestsellers_lookup=bs_l,
+        lookups=CarouselLookupTables(
+            p2p_candidates={},
+            subcat_sim_lookup=subcat_l,
+            cat_sim_lookup=cat_l,
+            bestsellers_lookup=bs_l,
+        ),
     )
     assert len(snapshots) == 1
     assert snapshots[0]["carousel_version"] == 1
@@ -401,3 +455,49 @@ def test_build_warm_seed_snapshots_populates_initial_version_1_carousels() -> No
     assert carousel[0]["price_category"] in PRICE_CATEGORIES
     assert carousel[0]["target_gender"]
     assert carousel[0]["target_age_group"]
+
+
+def test_bootstrap_ensures_lakebase_deploy_role_when_configured(mocker: MockerFixture) -> None:
+    """Verify bootstrap helper invokes ensure_lakebase_service_principal_role when project & SP are set."""
+    ensure_mock = mocker.patch(
+        "src.python.pipelines.bootstrap_catalog_and_backfill.ensure_lakebase_service_principal_role",
+        return_value=True,
+    )
+    opts = bootstrap_catalog_and_backfill.BackfillRunOptions(
+        ingest_service_principal_id="sp-uuid-123",
+        lakebase_project_id="recommender-oltp-dev",
+        lakebase_branch_id="production",
+    )
+    assert bootstrap_catalog_and_backfill._ensure_lakebase_deploy_role(opts) is True
+    ensure_mock.assert_called_once()
+    spec = ensure_mock.call_args.args[0]
+    assert spec.project_id == "recommender-oltp-dev"
+    assert spec.branch_id == "production"
+    assert spec.service_principal_id == "sp-uuid-123"
+
+
+def test_train_and_stream_delegate_active_sp_lakebase_role_check(
+    mocker: MockerFixture,
+) -> None:
+    """Verify training and streaming startup helpers delegate Lakebase SP role checks cleanly."""
+    train_ensure = mocker.patch(
+        "src.python.pipelines.train_similarity_and_ranker.ensure_active_sp_lakebase_role",
+        return_value=True,
+    )
+    stream_ensure = mocker.patch(
+        "src.python.pipelines.run_realtime_carousel_stream.ensure_active_sp_lakebase_role",
+        return_value=True,
+    )
+    train_similarity_and_ranker._ensure_active_sp_lakebase_role(
+        train_similarity_and_ranker.TrainRankerPipelineOptions(
+            lakebase_project_id="recommender-oltp-dev",
+            lakebase_branch_id="production",
+        )
+    )
+    run_realtime_carousel_stream._ensure_stream_sp_lakebase_role(
+        resolved_endpoint="recommender-oltp-dev.production.primary",
+        lakebase_project_id=None,
+        lakebase_branch_id="production",
+    )
+    train_ensure.assert_called_once_with(project_id="recommender-oltp-dev", branch_id="production")
+    stream_ensure.assert_called_once_with(project_id="recommender-oltp-dev", branch_id="production")

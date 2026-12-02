@@ -11,8 +11,9 @@ from pyspark.sql import DataFrame, SparkSession
 
 from src.python.modules.features.visual_embeddings import VisualSimilarityPair, build_visual_similarity_df
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog, generate_user_personas
-from src.python.modules.ingestion.event_simulator import simulate_historical_events
+from src.python.modules.ingestion.event_simulator import HistoricalSimulationConfig, simulate_historical_events
 from src.python.modules.training.ranker_datasets import (
+    DisjointFoldWindowSpec,
     RankingFoldDataset,
     build_disjoint_ranking_folds,
     concat_ranking_folds,
@@ -55,10 +56,12 @@ def spark_fold_inputs(spark: SparkSession) -> tuple[DataFrame, DataFrame, DataFr
         users=users,
         products=products,
         reference_time=ref_time,
-        lookback_days=30,
-        purchase_seed_days=45,
-        sessions_per_user=6,
-        seed=19,
+        config=HistoricalSimulationConfig(
+            lookback_days=30,
+            purchase_seed_days=45,
+            sessions_per_user=6,
+            seed=19,
+        ),
     )
     dim_prods = [{k: v for k, v in p.items() if k not in {"grid_sheet_name", "grid_row", "grid_col"}} for p in products]
     products_df = spark.createDataFrame(dim_prods)
@@ -89,8 +92,8 @@ def test_build_disjoint_ranking_folds_produces_three_temporal_splits(
         silver_events_df=events_df,
         products_df=products_df,
         reference_time=ref_time,
-        top_k_candidates=10,
         visual_sim_df=visual_sim_df,
+        window_spec=DisjointFoldWindowSpec(top_k_candidates=10),
     )
     for fold in (train_f, val_f, test_f):
         assert list(fold.features_df.columns) == list(RANKER_FEATURE_COLUMNS)

@@ -3,7 +3,7 @@ name: functional-programming
 description: "Authoritative skill for writing clean, testable, and maintainable Python and PySpark code using functional programming principles: pure functions, Column-first composition, .withColumns() projections, functools.reduce pipelines, and immutable configs."
 compatibility: "Python (>= 3.10), PySpark (>= 3.4, >= 4.0)"
 metadata:
-  version: "2.3.0"
+  version: "2.4.0"
 category: Python Engineering
 tags:
   - functional-programming
@@ -16,7 +16,7 @@ tags:
   - oop-design
 ---
 
-# Functional Programming for Python & PySpark Data Engineering (v2.3)
+# Functional Programming for Python & PySpark Data Engineering (v2.4)
 
 This skill defines functional programming (FP) patterns and clean object-oriented design for Python and PySpark Lakehouse engineering, grounded in **Mikołaj Sędek's Functional PySpark methodology** and the **Palantir PySpark Style Guide**.
 
@@ -28,7 +28,7 @@ This skill defines functional programming (FP) patterns and clean object-oriente
    - Every transformation function is a pure mathematical mapping from input to output with zero side effects, zero global state, and zero I/O calls.
 2. **Atomic Responsibility (Micro-Transformations)**:
    - Break large transformations into small, composable functions where each function performs a **single logical operation** (e.g., `filter_valid_users`, `standardize_user_attributes`, `deduplicate_latest_records`).
-   - Strictly enforce the **Function Size & Complexity Budgets** in Section 4: target **15–35 lines** (hard max **≤ 70 lines**, **≤ 50 statements**), **McCabe cyclomatic complexity < 10** (`C901`), **≤ 9 branches** (`PLR0912`), **≤ 6 returns** (`PLR0911`), **control-flow nesting depth ≤ 3** (`elif`-aware), and **loop nesting depth ≤ 2** (never write 3+ level nested loops).
+   - Strictly enforce the **Module Length, Function Size, Parameter & Complexity Budgets** in Section 4: module sweet spot **100–500 lines** (warning threshold **1,000 lines**, cohesion beats line count), function target **15–35 lines** (hard max **≤ 70 lines**, **≤ 50 statements**), **0–3 parameters** sweet spot (**≤ 5 parameters** ceiling, `PLR0913`), **McCabe cyclomatic complexity < 10** (`C901`), **≤ 9 branches** (`PLR0912`), **≤ 6 returns** (`PLR0911`), **control-flow nesting depth ≤ 3** (`elif`-aware), and **loop nesting depth ≤ 2** (never write 3+ level nested loops).
    - **Zero Magic Numbers & Strings**: Every threshold, decay rate, weight, multiplier, or status code must be exposed as a function argument with an explicit default value and explanatory comment, or defined as a documented module-level constant.
 3. **Batch Column Projections via `.withColumns()`**:
    - Never mutate a DataFrame reference repeatedly with `.withColumn()`. Construct a declarative dictionary `dict[str, Column]` and apply `.withColumns(col_dict)` in a single Catalyst projection.
@@ -93,32 +93,73 @@ Never iterate over `df.columns` with a `for` loop that reassigns `df = df.withCo
 
 ---
 
-## 4. Function Size, Complexity Budgets & Decomposition Patterns
+## 4. Module Length, Function Size, Parameters & Complexity Budgets
 
-Overly long or deeply branched functions obscure intent, hide edge-case bugs, and resist targeted unit testing. Every Python and PySpark function MUST stay within these mechanically enforced budgets:
+Overly long modules, bloated parameter lists, or deeply branched functions obscure intent, hide edge-case bugs, and resist targeted unit testing. Every Python and PySpark module and function MUST follow these budgets:
 
-| Metric | Target | Hard Ceiling | Automated Enforcement |
+| Metric | Sweet Spot / Target | Warning / Hard Ceiling | Automated Enforcement |
 | :--- | :---: | :---: | :--- |
-| **Physical lines per function** | 15–35 lines (methods: 5–25) | **≤ 70 lines** | `scripts/check_function_complexity.py` |
+| **Module / file length** | **100–500 lines** | **≤ 1,000 lines** (Pylint `max-module-lines`; cohesion beats line count) | Pylint `C0302` (`--enable=too-many-lines --max-module-lines=1000`) |
+| **Function parameters** | **0–3 parameters** | **≤ 5 parameters** (Pylint `max-args` / Ruff `PLR0913`) | Ruff `PLR0913` (`max-args = 5`) |
 | **AST statements per function** | ≤ 25 | **≤ 50** | Ruff `PLR0915` (`max-statements = 50`) |
-| **McCabe cyclomatic complexity** | ≤ 6 | **< 10 (≤ 9)** | Ruff `C901` (`max-complexity = 9`) & AST hook |
+| **McCabe cyclomatic complexity** | ≤ 6 | **< 10 (≤ 9)** | Ruff `C901` (`max-complexity = 9`) |
+| **Cognitive complexity** | ≤ 10 | **≤ 15** | `complexipy` (`--max-complexity-allowed 15`) |
 | **Branches per function** | ≤ 5 | **≤ 9** | Ruff `PLR0912` (`max-branches = 9`) |
 | **Return statements per function** | 1–3 | **≤ 6** | Ruff `PLR0911` (`max-returns = 6`) |
-| **Control-flow nesting depth (`elif`-aware)** | ≤ 2 | **≤ 3** | `scripts/check_function_complexity.py` |
-| **Loop nesting depth (`for`/`while`)** | ≤ 1 | **≤ 2** | `scripts/check_function_complexity.py` |
-| **Module / file length** | ≤ 200 lines | **≤ 250–300 lines** | Code review (`REVIEW_STANDARDS.md` PY-4) |
+
+### Python Module Length Guidelines
+- **Sweet spot (100–500 lines)**: Small enough to hold in your head at once and easy to navigate without excessive scrolling.
+- **Warning threshold (1,000 lines)**: Pylint's default `max-module-lines` limit is 1,000. Once a file crosses this mark, it typically contains multiple unrelated responsibilities that should be split into a package or focused sibling modules (e.g., separating config/schemas, pure domain logic, and I/O transport).
+- **When to ignore the limit (Cohesion beats line count)**: A 1,200-line module doing one well-defined job (e.g., a single parser or state machine) is better than six fragmented 200-line files that force you to jump back and forth to follow the logic (as in Python's standard library). When justified, document the cohesion rationale and opt out explicitly on line 1 (`# pylint: disable=too-many-lines`).
+
+### Python Function Parameter Guidelines
+- **Sweet spot (0–3 parameters)**: Functions with three or fewer arguments are easy to read, remember, and unit test.
+- **Warning threshold (> 5 parameters)**: Both Pylint (`max-args`) and Ruff (`PLR0913`) flag functions with more than 5 arguments by default.
+- **How to fix too many parameters**:
+  1. **Group related data**: If you pass `host`, `port`, `user`, and `password` (or simulation/ranking/sink settings) together, bundle them into a frozen `@dataclass(frozen=True)` (preferring Pydantic dataclasses when validation is helpful) or `NamedTuple`.
+  2. **Use keyword-only arguments (`*`)**: If a function genuinely needs many optional settings (common in configuration or data-science APIs), enforce keyword-only arguments with `*` so callers cannot pass error-prone positional argument lists:
+     ```python
+     # BAD: 7 positional parameters — impossible to read at call sites
+     def connect_db(host: str, port: int, user: str, password: str, database: str, sslmode: str, timeout: int) -> None: ...
+
+     # GOOD (Option 1 — group related data into a frozen dataclass / NamedTuple):
+     @dataclass(frozen=True)
+     class DatabaseConnectionConfig:
+         host: str
+         port: int = 5432
+         user: str = "app"
+         database: str = "databricks_postgres"
+         sslmode: str = "verify-full"
+         timeout_seconds: int = 30
+
+     def connect_db(config: DatabaseConnectionConfig, *, token_provider: Callable[[], str]) -> None: ...
+
+     # GOOD (Option 2 — enforce keyword-only arguments with `*` for optional config APIs):
+     def fit_ranker(
+         train_df: DataFrame,
+         *,
+         learning_rate: float = 0.05,
+         num_leaves: int = 31,
+         min_child_samples: int = 20,
+     ) -> Any: ...
+     ```
 
 ### Decomposition Patterns
 
 1. **Thin Orchestrator + Named Phase Helpers** (pipelines, entrypoints, multi-step workflows):
    Keep the top-level orchestrator to 20–35 lines so it reads top-to-bottom like a table of contents, delegating each cohesive phase to a focused private helper:
    ```python
-   def run_bootstrap_catalog_and_backfill(spark: SparkSession, config: RecommenderProjectConfig) -> dict[str, int]:
+   def run_bootstrap_catalog_and_backfill(
+       spark: SparkSession,
+       config: RecommenderProjectConfig,
+       options: BackfillRunOptions | None = None,
+   ) -> dict[str, int]:
        """Execute DDL bootstrap, dimension loads, thumbnail sync, and non-destructive event backfill."""
+       resolved = options or BackfillRunOptions()
        _execute_catalog_ddls(spark, config)
        products, users = _load_dimension_tables(spark, config)
-       studio_copied, fallback_written = _sync_thumbnails_if_enabled(products, config)
-       events_count = _backfill_historical_events(spark, config, users, products)
+       studio_copied, fallback_written = _sync_thumbnails_if_enabled(products, config, resolved)
+       events_count = _backfill_historical_events(spark, config, users, products, resolved)
        return {
            "products_count": len(products),
            "users_count": len(users),
@@ -146,13 +187,14 @@ Overly long or deeply branched functions obscure intent, hide edge-case bugs, an
    ```
 3. **Declarative Dispatch Maps over Long `if/elif` Chains**:
    Replace > 3-branch `if/elif` dispatchers with a typed dictionary (`dict[str, Callable[..., T]]`) or Spark `F.create_map` / `F.element_at`.
-4. **Bundle Cohesive Parameters into Frozen Pydantic Dataclasses**:
-   When a function requires more than 5–6 related parameters (paths, thresholds, window sizes), group them into a frozen Pydantic dataclass instead of threading loose arguments through helper chains.
+4. **Bundle Cohesive Parameters into Frozen Dataclasses / `NamedTuple`s (and `*` for Optional APIs)**:
+   Keep function signatures in the **0–3 parameter** sweet spot (**≤ 5** ceiling) by bundling related settings into frozen Pydantic dataclasses or `NamedTuple`s, and using keyword-only `*` when optional settings remain.
 5. **Pure Core vs. Thin I/O Shell (Without Over-Fragmenting)**:
    Extract pure domain transformations away from I/O, retries, and logging so each helper is independently unit-testable. Do **not** over-fragment into trivial 1–2 line single-use wrappers that merely obscure control flow without introducing a clear domain concept or reuse boundary.
 
 ### Verification Commands
 ```bash
 uv run ruff check src/python src/apps scripts tests
-uv run python scripts/check_function_complexity.py src/python src/apps scripts
+uv run complexipy --max-complexity-allowed 15 --failed src/python src/apps scripts
+uv run pylint --recursive=y --disable=all --enable=too-many-lines --max-module-lines=1000 --score=no src/python src/apps scripts
 ```

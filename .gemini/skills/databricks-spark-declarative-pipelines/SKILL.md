@@ -58,7 +58,7 @@ This skill provides authoritative patterns, architectural internals, and product
    - Declare third-party Python packages or wheels under `environment.dependencies` (never in `libraries`, which is strictly for pipeline source definitions).
    - **Never** add runtime `sys.path` crawlers, `Path(__file__).parents` probes, custom `pipeline.bundle_files_root` Spark conf workarounds, or `# noqa: E402` deferred imports inside pipeline `.py` files.
 9. **Keep Dataset Definitions Thin, Composable & Low-Complexity**:
-   - Keep `@dp.table` / `@dp.materialized_view` / `@dp.temporary_view` functions concise (**≤ 35–50 lines**, hard max **≤ 70 lines**, **McCabe CC < 10**, **nesting depth ≤ 3**, **loop depth ≤ 2**; enforced by `ruff check` + `scripts/check_function_complexity.py`).
+   - Keep pipeline modules in the **100–500 line** sweet spot (**≤ 1,000-line** Pylint `C0302` warning ceiling; cohesion beats line count) and keep `@dp.table` / `@dp.materialized_view` / `@dp.temporary_view` functions concise (**0–3 parameters**, **≤ 5** `PLR0913` ceiling via `@dataclass`/`NamedTuple` or keyword-only `*`; target **15–35 lines**, **≤ 50 statements**, **McCabe CC < 10**, **cognitive complexity ≤ 15**; enforced by `ruff check`, `complexipy`, and Pylint `C0302`).
    - Delegate multi-step cleansing, joins, feature derivations, and schema contracts to pure, unit-testable functions in `src/python/modules/` composed via `.transform()`.
 
 ---

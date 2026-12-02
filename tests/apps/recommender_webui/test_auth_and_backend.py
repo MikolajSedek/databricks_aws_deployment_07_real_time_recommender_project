@@ -54,7 +54,7 @@ def test_databricks_app_imports_cleanly_in_isolation_without_src_python() -> Non
         "            raise ModuleNotFoundError(f'Blocked repo import in isolated app runtime: {fullname}')\n"
         "        return None\n"
         "sys.meta_path.insert(0, _BlockRepoSrc())\n"
-        "import auth, backend, models, runtime_clients, app\n"
+        "import auth, backend_helpers, backend, components, models, runtime_clients, app\n"
         "assert callable(app.create_dash_app)\n"
         "assert callable(app.create_server)\n"
         "assert not any(m == 'src' or m.startswith('src.') for m in sys.modules)"
@@ -191,13 +191,17 @@ def test_lakebase_backend_loads_images_from_uc_volume_files_api_and_skips_cachin
         return None
 
     lb = backend.LakebaseBackend(
-        host="lakebase.example.local",
-        db_user="sp-app-client-id",
-        images_volume_path="data_engineering_dev.gold.product_images",
-        target_events_table_fqn="data_engineering_dev.bronze.raw_user_events",
-        token_provider=mocker.MagicMock(get_oauth_bearer=lambda: "oauth-token"),
-        pool=mocker.MagicMock(),
-        volume_file_reader=fake_reader,
+        backend.LakebaseBackendConfig(
+            host="lakebase.example.local",
+            db_user="sp-app-client-id",
+            images_volume_path="data_engineering_dev.gold.product_images",
+            target_events_table_fqn="data_engineering_dev.bronze.raw_user_events",
+        ),
+        backend.LakebaseBackendRuntime(
+            token_provider=mocker.MagicMock(get_oauth_bearer=lambda: "oauth-token"),
+            pool=mocker.MagicMock(),
+            volume_file_reader=fake_reader,
+        ),
     )
 
     data1, mime1, etag1 = lb.load_product_image_bytes("PRD-001")
@@ -264,20 +268,28 @@ def test_lakebase_backend_enforces_tls_identity_and_input_validation(
 
     with pytest.raises(ValueError, match="PGUSER or DATABRICKS_CLIENT_ID"):
         backend.LakebaseBackend(
-            host="lakebase.example.local",
-            images_volume_path="/Volumes/recommender_prod/gold/product_images",
-            target_events_table_fqn="recommender_prod.bronze.raw_user_events",
-            token_provider=mocker.MagicMock(get_oauth_bearer=lambda: "oauth-token"),
-            pool=fake_pool,
+            backend.LakebaseBackendConfig(
+                host="lakebase.example.local",
+                images_volume_path="/Volumes/recommender_prod/gold/product_images",
+                target_events_table_fqn="recommender_prod.bronze.raw_user_events",
+            ),
+            backend.LakebaseBackendRuntime(
+                token_provider=mocker.MagicMock(get_oauth_bearer=lambda: "oauth-token"),
+                pool=fake_pool,
+            ),
         )
 
     lb = backend.LakebaseBackend(
-        host="lakebase.example.local",
-        db_user="sp-app-client-id",
-        images_volume_path="/Volumes/recommender_prod/gold/product_images",
-        target_events_table_fqn="recommender_prod.bronze.raw_user_events",
-        token_provider=mocker.MagicMock(get_oauth_bearer=lambda: "oauth-secret-value"),
-        pool=fake_pool,
+        backend.LakebaseBackendConfig(
+            host="lakebase.example.local",
+            db_user="sp-app-client-id",
+            images_volume_path="/Volumes/recommender_prod/gold/product_images",
+            target_events_table_fqn="recommender_prod.bronze.raw_user_events",
+        ),
+        backend.LakebaseBackendRuntime(
+            token_provider=mocker.MagicMock(get_oauth_bearer=lambda: "oauth-secret-value"),
+            pool=fake_pool,
+        ),
     )
     conninfo = lb._make_conninfo()
     assert "sslmode=require" in conninfo
@@ -379,12 +391,16 @@ def test_lakebase_backend_fetch_user_snapshots_reads_embedded_and_fallback_recen
     fake_pool.connection.return_value.__enter__.return_value = fake_conn
 
     lb = backend.LakebaseBackend(
-        host="lakebase.example.local",
-        db_user="sp-app-client-id",
-        images_volume_path="recommender_dev.gold.product_images",
-        target_events_table_fqn="recommender_dev.bronze.raw_user_events",
-        token_provider=mocker.MagicMock(get_oauth_bearer=lambda: "oauth-secret-value"),
-        pool=fake_pool,
+        backend.LakebaseBackendConfig(
+            host="lakebase.example.local",
+            db_user="sp-app-client-id",
+            images_volume_path="recommender_dev.gold.product_images",
+            target_events_table_fqn="recommender_dev.bronze.raw_user_events",
+        ),
+        backend.LakebaseBackendRuntime(
+            token_provider=mocker.MagicMock(get_oauth_bearer=lambda: "oauth-secret-value"),
+            pool=fake_pool,
+        ),
     )
     assert lb._images_dir == Path("/Volumes/recommender_dev/gold/product_images")
 

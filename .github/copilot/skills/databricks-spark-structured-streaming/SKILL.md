@@ -55,7 +55,7 @@ This skill provides authoritative patterns, architectural best practices, and re
    - Always enable RocksDB State Store (with asynchronous checkpointing where applicable):
      `spark.conf.set("spark.sql.streaming.stateStore.providerClass", "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider")`
 8. **Keep Streaming Processors, `foreachBatch` Sinks & Wiring Functions Small & Modular**:
-   - Keep `StatefulProcessor.handleInputRows`, `foreachBatch` writers, and stream-wiring orchestrators **≤ 70 physical lines** (target **15–35 lines**), **≤ 50 statements**, **McCabe CC < 10**, **nesting depth ≤ 3**, and **loop depth ≤ 2** (enforced by `ruff check` + `scripts/check_function_complexity.py`).
+   - Keep streaming modules in the **100–500 line** sweet spot (**≤ 1,000-line** Pylint `C0302` warning ceiling; cohesion beats line count), keep function signatures at **0–3 parameters** (**≤ 5** `PLR0913` ceiling — bundle connection/sink/stream options into frozen `@dataclass`/`NamedTuple` configs or use keyword-only `*`), and keep `StatefulProcessor.handleInputRows`, `foreachBatch` writers, and stream-wiring orchestrators concise (target **15–35 lines**, **≤ 50 statements**, **McCabe CC < 10**, **cognitive complexity ≤ 15**; enforced by `ruff check`, `complexipy`, and Pylint `C0302`).
    - Extract payload decoding, state mutation, candidate scoring, guard clauses, and idempotent batch upserts into pure, unit-testable helper functions.
 
 ---

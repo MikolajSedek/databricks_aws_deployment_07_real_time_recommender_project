@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -17,8 +18,10 @@ from src.python.modules.features.visual_embeddings import (
     IMAGE_EMBEDDINGS_SCHEMA,
     VISUAL_SIMILARITY_SCHEMA,
     ImageEmbeddingEncoder,
+    ImageEncoderConfig,
     ProductImageRecord,
     VisualEmbeddingRecord,
+    VisualNeighborConfig,
     build_image_embeddings_df,
     build_visual_similarity_df,
     compute_visual_neighbors,
@@ -57,6 +60,23 @@ class VisualEmbeddingRunSummary:
     retrieval_engine: str
     model_name: str
     loaded_from_csv: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class VisualEmbeddingsRunOptions:
+    """Optional runtime overrides, neighbor retrieval thresholds, and persistence controls for Task 2B."""
+
+    products_df: DataFrame | None = None
+    existing_embeddings_df: DataFrame | None = None
+    encoder: ImageEmbeddingEncoder | None = None
+    volume_root_override: Path | None = None
+    precomputed_csv_path: Path | None = None
+    top_k: int = VISUAL_SIMILARITY_TOP_K
+    ann_threshold: int = VISUAL_EMBEDDING_ANN_THRESHOLD
+    batch_size: int = 32
+    reference_time: datetime | None = None
+    persist_tables: bool = True
+    table_format: str = "delta"
 
 
 @dataclass(frozen=True)
@@ -255,8 +275,7 @@ def _compute_and_build_visual_similarity(
     merged_embeddings_df: DataFrame,
     *,
     skipped_count: int,
-    top_k: int,
-    ann_threshold: int,
+    options: VisualEmbeddingsRunOptions,
     ref_utc: datetime,
 ) -> tuple[DataFrame, DataFrame, int, str]:
     """Materialize merged embeddings and compute adaptive Exact/HNSW top-K visual neighbors."""
@@ -283,8 +302,7 @@ def _compute_and_build_visual_similarity(
         pairs = compute_visual_neighbors(
             product_ids=product_ids,
             embeddings=matrix,
-            top_k=top_k,
-            ann_threshold=ann_threshold,
+            config=VisualNeighborConfig(top_k=options.top_k, ann_threshold=options.ann_threshold),
         )
         engine_name = pairs[0].retrieval_engine if pairs else "none"
         visual_sim_df = build_visual_similarity_df(spark, pairs, computed_at=ref_utc)
@@ -293,7 +311,7 @@ def _compute_and_build_visual_similarity(
             len(pairs),
             len(embedded_rows),
             engine_name,
-            top_k,
+            options.top_k,
         )
         span.set_outputs({"pairs_computed": len(pairs), "retrieval_engine": engine_name})
         return materialized_embeddings_df, visual_sim_df, len(pairs), engine_name
@@ -302,32 +320,30 @@ def _compute_and_build_visual_similarity(
 def _resolve_embedding_inputs(
     spark: SparkSession,
     config: RecommenderProjectConfig,
-    *,
-    products_df: DataFrame | None,
-    existing_embeddings_df: DataFrame | None,
-    encoder: ImageEmbeddingEncoder | None,
-    volume_root_override: Path | None,
-    precomputed_csv_path: Path | None,
-    batch_size: int,
+    options: VisualEmbeddingsRunOptions,
 ) -> tuple[ImageEmbeddingEncoder, DataFrame, DataFrame | None, Path | None]:
     """Resolve active image encoder, input catalog/cache DataFrames, and optional precomputed CSV path."""
-    resolved_encoder = encoder or create_image_encoder(
-        backend=config.visual_embedding_backend,
-        model_name=config.visual_embedding_model_name,
-        endpoint_name=config.visual_ai_gateway_endpoint,
-        batch_size=batch_size,
-        model_revision=config.visual_embedding_model_revision,
+    resolved_encoder = options.encoder or create_image_encoder(
+        ImageEncoderConfig(
+            backend=config.visual_embedding_backend,
+            model_name=config.visual_embedding_model_name,
+            endpoint_name=config.visual_ai_gateway_endpoint,
+            batch_size=options.batch_size,
+            model_revision=config.visual_embedding_model_revision,
+        )
     )
-    resolved_products_df = products_df if products_df is not None else spark.table(config.dim_products_fqn)
+    resolved_products_df = (
+        options.products_df if options.products_df is not None else spark.table(config.dim_products_fqn)
+    )
     resolved_existing_df = (
-        existing_embeddings_df
-        if existing_embeddings_df is not None
+        options.existing_embeddings_df
+        if options.existing_embeddings_df is not None
         else read_optional_table(spark, config.image_embeddings_fqn)
     )
     resolved_csv = _resolve_precomputed_csv_path(
-        precomputed_csv_path,
+        options.precomputed_csv_path,
         config,
-        allow_volume_autodiscovery=(encoder is None and volume_root_override is None),
+        allow_volume_autodiscovery=(options.encoder is None and options.volume_root_override is None),
     )
     return resolved_encoder, resolved_products_df, resolved_existing_df, resolved_csv
 
@@ -352,29 +368,13 @@ def run_compute_visual_embeddings(
     spark: SparkSession,
     config: RecommenderProjectConfig,
     *,
-    products_df: DataFrame | None = None,
-    existing_embeddings_df: DataFrame | None = None,
-    encoder: ImageEmbeddingEncoder | None = None,
-    volume_root_override: Path | None = None,
-    precomputed_csv_path: Path | None = None,
-    top_k: int = VISUAL_SIMILARITY_TOP_K,
-    ann_threshold: int = VISUAL_EMBEDDING_ANN_THRESHOLD,
-    batch_size: int = 32,
-    reference_time: datetime | None = None,
-    persist_tables: bool = True,
-    table_format: str = "delta",
+    options: VisualEmbeddingsRunOptions | None = None,
 ) -> tuple[VisualEmbeddingRunSummary, DataFrame, DataFrame]:
     """Load precomputed CSV embeddings (if available), incrementally embed stale images, and refresh similarities."""
-    ref_utc = (reference_time or datetime.now(UTC)).astimezone(UTC)
+    opts = options or VisualEmbeddingsRunOptions()
+    ref_utc = (opts.reference_time or datetime.now(UTC)).astimezone(UTC)
     resolved_encoder, resolved_products_df, resolved_existing_df, resolved_csv = _resolve_embedding_inputs(
-        spark,
-        config,
-        products_df=products_df,
-        existing_embeddings_df=existing_embeddings_df,
-        encoder=encoder,
-        volume_root_override=volume_root_override,
-        precomputed_csv_path=precomputed_csv_path,
-        batch_size=batch_size,
+        spark, config, opts
     )
 
     partition = _detect_stale_and_cached_images(
@@ -382,7 +382,7 @@ def run_compute_visual_embeddings(
         resolved_existing_df,
         resolved_csv,
         resolved_encoder.model_name,
-        volume_root_override,
+        opts.volume_root_override,
     )
     merged_embeddings_df, total_new_count = _embed_and_merge_images(
         spark, partition, resolved_existing_df, resolved_encoder, ref_utc
@@ -391,13 +391,12 @@ def run_compute_visual_embeddings(
         spark,
         merged_embeddings_df,
         skipped_count=partition.skipped_count,
-        top_k=top_k,
-        ann_threshold=ann_threshold,
+        options=opts,
         ref_utc=ref_utc,
     )
 
-    if persist_tables:
-        _persist_visual_feature_tables(visual_sim_df, materialized_embeddings_df, config, table_format)
+    if opts.persist_tables:
+        _persist_visual_feature_tables(visual_sim_df, materialized_embeddings_df, config, opts.table_format)
 
     summary = VisualEmbeddingRunSummary(
         total_catalog_products=partition.total_products,
@@ -433,7 +432,7 @@ def run_compute_visual_embeddings(
 @click.option("--top-k", default=VISUAL_SIMILARITY_TOP_K, type=int, show_default=True)
 @click.option("--ann-threshold", default=VISUAL_EMBEDDING_ANN_THRESHOLD, type=int, show_default=True)
 @click.option("--batch-size", default=32, type=int, show_default=True)
-def main(
+def main(  # noqa: PLR0913
     catalog: str,
     backend: str,
     model_name: str,
@@ -463,11 +462,13 @@ def main(
     summary, _, _ = run_compute_visual_embeddings(
         spark=spark,
         config=config,
-        volume_root_override=volume_root_override,
-        precomputed_csv_path=precomputed_csv,
-        top_k=top_k,
-        ann_threshold=ann_threshold,
-        batch_size=batch_size,
+        options=VisualEmbeddingsRunOptions(
+            volume_root_override=volume_root_override,
+            precomputed_csv_path=precomputed_csv,
+            top_k=top_k,
+            ann_threshold=ann_threshold,
+            batch_size=batch_size,
+        ),
     )
     logger.info("Visual embeddings finished: {}", summary)
     click.echo(
