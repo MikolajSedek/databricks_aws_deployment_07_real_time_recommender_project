@@ -64,10 +64,14 @@ jobs:
       BUNDLE_VAR_lakebase_host: ${{ vars.LAKEBASE_HOST }}
       BUNDLE_VAR_streaming_pause_status: ${{ vars.STREAMING_PAUSE_STATUS }}
     steps:
-      - name: Enforce Dev-Only Deployment Guard
+      - name: Enforce Dev-Only & Main-Branch Deployment Guard
         run: |
           if [ "${{ inputs.target }}" != "dev" ] || [ "${{ inputs.environment }}" != "dev" ]; then
             echo "::error::GitHub Actions deployment is strictly restricted to the 'dev' environment."
+            exit 1
+          fi
+          if [ "${{ inputs.dry_run }}" != "true" ] && [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::GitHub Actions deployment is strictly restricted to the 'main' branch (current ref: ${GITHUB_REF})."
             exit 1
           fi
 
@@ -103,6 +107,46 @@ jobs:
       - name: Deploy Databricks Asset Bundle (dev)
         if: ${{ !inputs.dry_run }}
         run: databricks bundle deploy --target dev
+
+      - name: Ensure Lakebase Postgres Role for Deploy Service Principal
+        if: ${{ !inputs.dry_run }}
+        env:
+          LAKEBASE_PROJECT_ID: recommender-oltp-${{ inputs.target }}
+          LAKEBASE_BRANCH_ID: production
+          DEPLOY_SP_ID: ${{ vars.DEPLOY_SERVICE_PRINCIPAL_ID || secrets.DATABRICKS_CLIENT_ID || secrets.DATABRICKS_SERVICE_PRINCIPAL_ID }}
+        run: |
+          set -euo pipefail
+          PARENT="projects/${LAKEBASE_PROJECT_ID}/branches/${LAKEBASE_BRANCH_ID}"
+          EXISTING_ROLES=$(databricks postgres list-roles "${PARENT}" --output json)
+          if printf '%s' "${EXISTING_ROLES}" | python3 -c '
+          import json, os, sys
+          sp_id = os.environ["DEPLOY_SP_ID"].strip()
+          roles = json.load(sys.stdin)
+          found = any(
+              (r.get("status", {}).get("postgres_role") or r.get("spec", {}).get("postgres_role")) == sp_id
+              for r in (roles if isinstance(roles, list) else roles.get("roles", []))
+          )
+          sys.exit(0 if found else 1)
+          '; then
+            echo "Lakebase Postgres role for Service Principal '${DEPLOY_SP_ID}' already exists on '${PARENT}'."
+          else
+            echo "Creating Lakebase Postgres role for Service Principal '${DEPLOY_SP_ID}' on '${PARENT}'..."
+            ROLE_JSON=$(python3 -c '
+          import json, os
+          print(json.dumps({
+              "spec": {
+                  "identity_type": "SERVICE_PRINCIPAL",
+                  "postgres_role": os.environ["DEPLOY_SP_ID"].strip(),
+                  "auth_method": "LAKEBASE_OAUTH_V1",
+                  "membership_roles": ["DATABRICKS_SUPERUSER"],
+              }
+          }))
+          ')
+            databricks postgres create-role "${PARENT}" \
+              --role-id "deploy-service-principal" \
+              --replace-existing \
+              --json "${ROLE_JSON}"
+          fi
 
       - name: Deploy Databricks App Source (Optional)
         if: ${{ !inputs.dry_run && inputs.deploy_app }}

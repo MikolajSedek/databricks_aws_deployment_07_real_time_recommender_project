@@ -21,6 +21,11 @@ from src.python.modules.ingestion.catalog_generator import (
 from src.python.modules.ingestion.event_simulator import HistoricalSimulationConfig, simulate_historical_events
 from src.python.modules.ingestion.image_grid_slicer import render_fallback_product_webp
 from src.python.modules.utils.config import RecommenderProjectConfig, resolve_default_catalog
+from src.python.modules.utils.lakebase_auth import (
+    DEFAULT_LAKEBASE_BRANCH_ID,
+    LakebaseRoleSpec,
+    ensure_lakebase_service_principal_role,
+)
 from src.python.modules.utils.metadata import (
     build_dim_products_schema,
     build_dim_users_schema,
@@ -43,6 +48,8 @@ class BackfillRunOptions:
     ingest_service_principal_id: str | None = None
     app_service_principal_id: str | None = None
     sliced_thumbnails_dir: str | None = None
+    lakebase_project_id: str | None = None
+    lakebase_branch_id: str = DEFAULT_LAKEBASE_BRANCH_ID
     lookback_days: int = 30
     purchase_seed_days: int = 90
     num_users: int = 2000
@@ -181,6 +188,21 @@ def _execute_unity_catalog_ddls(
             raise
 
 
+def _ensure_lakebase_deploy_role(options: BackfillRunOptions) -> bool:
+    """Ensure the deployment Service Principal has a Lakebase Postgres OAuth role when Lakebase is configured."""
+    project_id = (options.lakebase_project_id or "").strip()
+    sp_id = (options.ingest_service_principal_id or "").strip()
+    if not project_id or not sp_id:
+        return False
+    return ensure_lakebase_service_principal_role(
+        LakebaseRoleSpec(
+            project_id=project_id,
+            branch_id=options.lakebase_branch_id,
+            service_principal_id=sp_id,
+        )
+    )
+
+
 def _materialize_dimension_tables(
     spark: SparkSession,
     config: RecommenderProjectConfig,
@@ -310,6 +332,7 @@ def run_bootstrap_catalog_and_backfill(
 
     logger.info("Beginning catalog bootstrap and dimension/event population for catalog '{}'", config.catalog)
     _execute_unity_catalog_ddls(spark, config, resolved_opts)
+    _ensure_lakebase_deploy_role(resolved_opts)
     products, users = _materialize_dimension_tables(spark, config, now_utc, resolved_opts)
     studio_copied, fallback_written = _materialize_volume_thumbnails(products, config, resolved_opts)
     events_count = _backfill_historical_events(spark, config, users, products, resolved_opts)
@@ -336,6 +359,8 @@ def run_bootstrap_catalog_and_backfill(
         "WebP thumbnails to sync to UC Volume."
     ),
 )
+@click.option("--lakebase-project-id", default=None, type=str)
+@click.option("--lakebase-branch-id", default=DEFAULT_LAKEBASE_BRANCH_ID, show_default=True)
 @click.option("--lookback-days", default=30, type=int, show_default=True)
 @click.option("--purchase-seed-days", default=90, type=int, show_default=True)
 @click.option("--sessions-per-user", default=12, type=int, show_default=True)
@@ -351,6 +376,8 @@ def main(  # noqa: PLR0913
     ingest_service_principal_id: str | None,
     app_service_principal_id: str | None,
     sliced_thumbnails_dir: str | None,
+    lakebase_project_id: str | None,
+    lakebase_branch_id: str,
     lookback_days: int,
     purchase_seed_days: int,
     sessions_per_user: int,
@@ -368,6 +395,8 @@ def main(  # noqa: PLR0913
             ingest_service_principal_id=ingest_service_principal_id,
             app_service_principal_id=app_service_principal_id,
             sliced_thumbnails_dir=sliced_thumbnails_dir,
+            lakebase_project_id=lakebase_project_id,
+            lakebase_branch_id=lakebase_branch_id,
             lookback_days=lookback_days,
             purchase_seed_days=purchase_seed_days,
             sessions_per_user=sessions_per_user,

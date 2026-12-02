@@ -8,6 +8,7 @@ from pyspark.sql import SparkSession
 
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog, generate_user_personas
 from src.python.modules.ingestion.zerobus_producer import (
+    DEFAULT_ZEROBUS_BATCH_DELAY_MS,
     DEFAULT_ZEROBUS_BATCH_SIZE,
     DEFAULT_ZEROBUS_BATCHES_PER_ROUND,
     DEFAULT_ZEROBUS_CLIENT_ID_KEY,
@@ -55,7 +56,7 @@ def _emit_publish_summary(target_table_fqn: str, stats: ZerobusPublishStats) -> 
     help="Batches per Markov-chain round before flushing and starting the next round.",
 )
 @click.option("--batch-size", default=DEFAULT_ZEROBUS_BATCH_SIZE, type=int, show_default=True)
-@click.option("--batch-delay-ms", default=0, type=int, show_default=True)
+@click.option("--batch-delay-ms", default=DEFAULT_ZEROBUS_BATCH_DELAY_MS, type=int, show_default=True)
 @click.option("--flush-every-batches", default=DEFAULT_ZEROBUS_FLUSH_EVERY_BATCHES, type=int, show_default=True)
 @click.option(
     "--ingest-chunk-size",

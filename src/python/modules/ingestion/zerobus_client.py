@@ -127,6 +127,18 @@ def _get_workspace_client(workspace_client: Any | None = None) -> Any | None:
         return None
 
 
+def _discover_workspace_url_via_spark(spark: Any | None = None) -> str:
+    """Resolve the canonical workspace deployment URL from Spark conf on classic/serverless clusters."""
+    if spark is None:
+        return ""
+    try:
+        raw_url = spark.conf.get("spark.databricks.workspaceUrl", "")
+        return _normalize_https_url(str(raw_url or ""))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Unable to read spark.databricks.workspaceUrl from SparkSession: {}", exc)
+        return ""
+
+
 def _discover_workspace_url_via_sdk(workspace_client: Any | None = None) -> str:
     """Resolve the Databricks workspace URL from Databricks SDK `WorkspaceClient().config.host`."""
     client = _get_workspace_client(workspace_client)
@@ -136,13 +148,27 @@ def _discover_workspace_url_via_sdk(workspace_client: Any | None = None) -> str:
     return _normalize_https_url(str(host))
 
 
+def _discover_workspace_region_via_sdk(client: Any) -> str:
+    """Resolve the workspace cloud region from Unity Catalog metastore summary via Databricks SDK."""
+    metastores_api = getattr(client, "metastores", None)
+    if metastores_api is None or not hasattr(metastores_api, "summary"):
+        return ""
+    try:
+        return str(getattr(metastores_api.summary(), "region", "") or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Unable to query metastore region from Databricks SDK for Zerobus endpoint: {}", exc)
+        return ""
+
+
 def _discover_zerobus_endpoint_via_sdk(zerobus_region: str | None, workspace_client: Any | None = None) -> str:
     """Derive the Zerobus gRPC server endpoint from Databricks SDK workspace ID and AWS/cloud region."""
-    region = (zerobus_region or os.environ.get("ZEROBUS_REGION", "")).strip()
-    if not region:
-        return ""
     client = _get_workspace_client(workspace_client)
     if client is None or not hasattr(client, "get_workspace_id"):
+        return ""
+    region = (
+        zerobus_region or os.environ.get("ZEROBUS_REGION", "") or _discover_workspace_region_via_sdk(client)
+    ).strip()
+    if not region:
         return ""
     try:
         workspace_id = str(client.get_workspace_id()).strip()
@@ -211,6 +237,7 @@ def resolve_zerobus_settings(options: ZerobusClientOptions | None = None) -> Zer
         opts.workspace_url
         or os.environ.get("DATABRICKS_HOST", "")
         or os.environ.get("DATABRICKS_WORKSPACE_URL", "")
+        or _discover_workspace_url_via_spark(opts.spark)
         or _discover_workspace_url_via_sdk(workspace_client=opts.workspace_client)
     )
     client_id, client_secret = _resolve_oauth_credentials(opts)

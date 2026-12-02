@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import os
+import posixpath
 from typing import Any
 
 import mlflow
@@ -67,6 +68,77 @@ def is_databricks_tracking_uri(tracking_uri: str | None = None) -> bool:
     return uri == "databricks" or uri.startswith("databricks://")
 
 
+def _pick_preferred_sql_warehouse_id(warehouses: list[Any]) -> str | None:
+    """Select Serverless Starter Warehouse, else any serverless warehouse, else first valid warehouse ID."""
+    valid = [wh for wh in warehouses if str(getattr(wh, "id", "") or "").strip()]
+    if not valid:
+        return None
+    for wh in valid:
+        if str(getattr(wh, "name", "") or "").strip().lower() == "serverless starter warehouse":
+            return str(wh.id).strip()
+    for wh in valid:
+        if bool(getattr(wh, "enable_serverless_compute", False)):
+            return str(wh.id).strip()
+    return str(valid[0].id).strip()
+
+
+def resolve_tracing_sql_warehouse_id(
+    sql_warehouse_id: str | None = None,
+    *,
+    workspace_client: Any | None = None,
+) -> str | None:
+    """Resolve a SQL Warehouse ID for UC traces from explicit arg, env var, or Databricks SDK discovery."""
+    explicit = (sql_warehouse_id or "").strip()
+    if explicit:
+        return explicit
+    env_val = os.environ.get("MLFLOW_TRACING_SQL_WAREHOUSE_ID", "").strip()
+    if env_val:
+        return env_val
+    if workspace_client is None and not is_databricks_tracking_uri():
+        return None
+    try:
+        client = workspace_client
+        if client is None:
+            from databricks.sdk import WorkspaceClient
+
+            client = WorkspaceClient()
+        discovered = _pick_preferred_sql_warehouse_id(list(client.warehouses.list()))
+        if discovered:
+            logger.info("Auto-discovered SQL Warehouse '{}' for MLflow Unity Catalog tracing.", discovered)
+        return discovered
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("SQL Warehouse auto-discovery for UC tracing unavailable: {}", exc)
+        return None
+
+
+def _ensure_experiment_parent_dir(
+    experiment_name: str,
+    *,
+    workspace_client: Any | None = None,
+) -> None:
+    """Ensure the parent Databricks workspace folder exists before MLflow creates an experiment."""
+    cleaned = experiment_name.strip().rstrip("/")
+    if not cleaned.startswith("/"):
+        return
+    parent_dir = posixpath.dirname(cleaned)
+    if parent_dir in {"", "/", "/Shared", "/Users"}:
+        return
+    if workspace_client is None and not is_databricks_tracking_uri():
+        return
+    try:
+        client = workspace_client
+        if client is None:
+            from databricks.sdk import WorkspaceClient
+
+            client = WorkspaceClient()
+        client.workspace.mkdirs(parent_dir)
+        logger.debug("Ensured MLflow experiment parent directory '{}' exists.", parent_dir)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Could not ensure workspace folder '{}' for experiment '{}': {}", parent_dir, experiment_name, exc
+        )
+
+
 def configure_uc_experiment_tracing(
     experiment_name: str,
     catalog_name: str,
@@ -82,8 +154,11 @@ def configure_uc_experiment_tracing(
     `<table_prefix>_otel_annotations`, and `<table_prefix>_otel_metrics`. On local SQLite/file
     tracking URIs, activates the experiment without a UC location binding.
     """
-    if sql_warehouse_id and not os.environ.get("MLFLOW_TRACING_SQL_WAREHOUSE_ID"):
-        os.environ["MLFLOW_TRACING_SQL_WAREHOUSE_ID"] = sql_warehouse_id
+    resolved_wh = resolve_tracing_sql_warehouse_id(sql_warehouse_id)
+    if resolved_wh and not os.environ.get("MLFLOW_TRACING_SQL_WAREHOUSE_ID"):
+        os.environ["MLFLOW_TRACING_SQL_WAREHOUSE_ID"] = resolved_wh
+
+    _ensure_experiment_parent_dir(experiment_name)
 
     if is_databricks_tracking_uri():
         uc_location = UnityCatalog(

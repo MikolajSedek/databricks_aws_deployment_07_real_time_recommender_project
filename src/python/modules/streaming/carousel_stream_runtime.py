@@ -69,7 +69,7 @@ class CarouselStreamOptions:
     sync_recent_events_table: bool = False
     checkpoint_subdir: str = DEFAULT_CHECKPOINT_SUBDIR
     fallback_refresh_seconds: int = 300
-    trigger_mode: str = TRIGGER_MODE_PROCESSING_TIME
+    trigger_mode: str = TRIGGER_MODE_AVAILABLE_NOW
     trigger_seconds: int = 2
     attach_listener: bool = True
     max_cycles: int = 0
@@ -138,7 +138,7 @@ class RecommenderStreamingMetricsListener(StreamingQueryListener):
 
 
 def apply_stream_trigger(writer: Any, *, trigger_mode: str, trigger_seconds: int) -> Any:
-    """Attach either bounded `availableNow=True` (Serverless) or `processingTime` trigger to a stream writer."""
+    """Attach either bounded `availableNow=True` (default) or `processingTime` trigger to a stream writer."""
     normalized_trigger = trigger_mode.strip().lower()
     if normalized_trigger == TRIGGER_MODE_AVAILABLE_NOW:
         return writer.trigger(availableNow=True)

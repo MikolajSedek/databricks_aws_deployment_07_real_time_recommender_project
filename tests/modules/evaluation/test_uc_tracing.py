@@ -10,10 +10,12 @@ from pytest_mock import MockerFixture
 
 from src.python.modules.evaluation.uc_tracing import (
     UcTraceMigrationConfig,
+    _ensure_experiment_parent_dir,
     configure_uc_experiment_tracing,
     is_databricks_tracking_uri,
     migrate_experiment_traces_to_uc,
     migrate_v1_uc_traces_to_v2,
+    resolve_tracing_sql_warehouse_id,
 )
 
 
@@ -148,3 +150,62 @@ def test_migrate_experiment_traces_to_uc_flows(
 
     mock_import.side_effect = ModuleNotFoundError("no databricks.migrations")
     assert migrate_v1_uc_traces_to_v2("cat.old_schema", "cat.ml_traces.new_pfx") == "v1_to_v2_sdk_not_installed"
+
+
+@pytest.mark.parametrize(
+    ("warehouses", "expected"),
+    [
+        (
+            [
+                SimpleNamespace(id="wh_classic", name="Classic", enable_serverless_compute=False),
+                SimpleNamespace(id="wh_starter", name="Serverless Starter Warehouse", enable_serverless_compute=True),
+            ],
+            "wh_starter",
+        ),
+        (
+            [
+                SimpleNamespace(id="wh_classic", name="Classic", enable_serverless_compute=False),
+                SimpleNamespace(id="wh_srv", name="Analytics Serverless", enable_serverless_compute=True),
+            ],
+            "wh_srv",
+        ),
+        ([SimpleNamespace(id="wh_only", name="Only", enable_serverless_compute=False)], "wh_only"),
+        ([], None),
+    ],
+    ids=["prefers_starter", "prefers_serverless", "falls_back_first", "empty_list"],
+)
+def test_resolve_tracing_sql_warehouse_id_auto_discovery(
+    warehouses: list[SimpleNamespace],
+    expected: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    """Verify SQL warehouse auto-discovery priority and explicit/env overrides."""
+    monkeypatch.delenv("MLFLOW_TRACING_SQL_WAREHOUSE_ID", raising=False)
+    fake_client = mocker.MagicMock()
+    fake_client.warehouses.list.return_value = warehouses
+    assert resolve_tracing_sql_warehouse_id(workspace_client=fake_client) == expected
+    assert resolve_tracing_sql_warehouse_id("wh_explicit", workspace_client=fake_client) == "wh_explicit"
+
+
+@pytest.mark.parametrize(
+    ("experiment_name", "expected_mkdir"),
+    [
+        ("/Shared/realtime_recommender/dev/lgbm_ranker", "/Shared/realtime_recommender/dev"),
+        ("/Shared/top_level_exp", None),
+        ("relative_local_exp", None),
+    ],
+    ids=["nested_shared_dir", "top_level_shared", "relative_name"],
+)
+def test_ensure_experiment_parent_dir(
+    experiment_name: str,
+    expected_mkdir: str | None,
+    mocker: MockerFixture,
+) -> None:
+    """Verify nested workspace folders are created via mkdirs while root/relative paths are skipped."""
+    fake_client = mocker.MagicMock()
+    _ensure_experiment_parent_dir(experiment_name, workspace_client=fake_client)
+    if expected_mkdir is None:
+        fake_client.workspace.mkdirs.assert_not_called()
+    else:
+        fake_client.workspace.mkdirs.assert_called_once_with(expected_mkdir)

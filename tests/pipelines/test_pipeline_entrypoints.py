@@ -220,14 +220,15 @@ def test_build_enriched_event_stream_derives_event_timestamp_and_projects_mercha
 @pytest.mark.parametrize(
     ("trigger_mode", "expected_trigger_kwargs"),
     [
-        ("processing_time", {"processingTime": "2 seconds"}),
+        (None, {"availableNow": True}),
         ("available_now", {"availableNow": True}),
+        ("processing_time", {"processingTime": "2 seconds"}),
     ],
-    ids=["classic_processing_time", "serverless_available_now"],
+    ids=["default_available_now", "explicit_available_now", "classic_processing_time"],
 )
 def test_launch_realtime_carousel_stream_configures_native_lakebase_sink(
     mocker: MockerFixture,
-    trigger_mode: str,
+    trigger_mode: str | None,
     expected_trigger_kwargs: dict[str, Any],
 ) -> None:
     """Verify launch_realtime_carousel_stream configures native format('postgresql') sink and trigger mode."""
@@ -260,18 +261,20 @@ def test_launch_realtime_carousel_stream_configures_native_lakebase_sink(
     )
 
     config = RecommenderProjectConfig(catalog="recommender_dev")
+    option_kwargs: dict[str, Any] = {
+        "lakebase_endpoint_ref": "recommender-oltp-dev.production.primary",
+        "lakebase_database": "databricks_postgres",
+        "sink_mode": "native",
+        "sink_batch_size": 500,
+        "sink_batch_interval": "100 milliseconds",
+        "trigger_seconds": 2,
+    }
+    if trigger_mode is not None:
+        option_kwargs["trigger_mode"] = trigger_mode
     result = run_realtime_carousel_stream.launch_realtime_carousel_stream(
         spark=fake_spark,
         config=config,
-        options=run_realtime_carousel_stream.CarouselStreamOptions(
-            lakebase_endpoint_ref="recommender-oltp-dev.production.primary",
-            lakebase_database="databricks_postgres",
-            sink_mode="native",
-            sink_batch_size=500,
-            sink_batch_interval="100 milliseconds",
-            trigger_mode=trigger_mode,
-            trigger_seconds=2,
-        ),
+        options=run_realtime_carousel_stream.CarouselStreamOptions(**option_kwargs),
     )
 
     assert result is fake_query
@@ -286,6 +289,13 @@ def test_launch_realtime_carousel_stream_configures_native_lakebase_sink(
     assert option_map["batchsize"] == "500"
     assert option_map["batchinterval"] == "100 milliseconds"
     assert option_map["checkpointLocation"].endswith("/realtime_carousel_v2_native")
+
+
+def test_realtime_carousel_stream_defaults_to_available_now_trigger() -> None:
+    """Verify CarouselStreamOptions and Click CLI --trigger-mode both default to available_now."""
+    assert run_realtime_carousel_stream.CarouselStreamOptions().trigger_mode == "available_now"
+    trigger_opt = next(param for param in run_realtime_carousel_stream.main.params if param.name == "trigger_mode")
+    assert trigger_opt.default == "available_now"
 
 
 @pytest.mark.parametrize(
@@ -445,3 +455,49 @@ def test_build_warm_seed_snapshots_populates_initial_version_1_carousels() -> No
     assert carousel[0]["price_category"] in PRICE_CATEGORIES
     assert carousel[0]["target_gender"]
     assert carousel[0]["target_age_group"]
+
+
+def test_bootstrap_ensures_lakebase_deploy_role_when_configured(mocker: MockerFixture) -> None:
+    """Verify bootstrap helper invokes ensure_lakebase_service_principal_role when project & SP are set."""
+    ensure_mock = mocker.patch(
+        "src.python.pipelines.bootstrap_catalog_and_backfill.ensure_lakebase_service_principal_role",
+        return_value=True,
+    )
+    opts = bootstrap_catalog_and_backfill.BackfillRunOptions(
+        ingest_service_principal_id="sp-uuid-123",
+        lakebase_project_id="recommender-oltp-dev",
+        lakebase_branch_id="production",
+    )
+    assert bootstrap_catalog_and_backfill._ensure_lakebase_deploy_role(opts) is True
+    ensure_mock.assert_called_once()
+    spec = ensure_mock.call_args.args[0]
+    assert spec.project_id == "recommender-oltp-dev"
+    assert spec.branch_id == "production"
+    assert spec.service_principal_id == "sp-uuid-123"
+
+
+def test_train_and_stream_delegate_active_sp_lakebase_role_check(
+    mocker: MockerFixture,
+) -> None:
+    """Verify training and streaming startup helpers delegate Lakebase SP role checks cleanly."""
+    train_ensure = mocker.patch(
+        "src.python.pipelines.train_similarity_and_ranker.ensure_active_sp_lakebase_role",
+        return_value=True,
+    )
+    stream_ensure = mocker.patch(
+        "src.python.pipelines.run_realtime_carousel_stream.ensure_active_sp_lakebase_role",
+        return_value=True,
+    )
+    train_similarity_and_ranker._ensure_active_sp_lakebase_role(
+        train_similarity_and_ranker.TrainRankerPipelineOptions(
+            lakebase_project_id="recommender-oltp-dev",
+            lakebase_branch_id="production",
+        )
+    )
+    run_realtime_carousel_stream._ensure_stream_sp_lakebase_role(
+        resolved_endpoint="recommender-oltp-dev.production.primary",
+        lakebase_project_id=None,
+        lakebase_branch_id="production",
+    )
+    train_ensure.assert_called_once_with(project_id="recommender-oltp-dev", branch_id="production")
+    stream_ensure.assert_called_once_with(project_id="recommender-oltp-dev", branch_id="production")

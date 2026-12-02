@@ -48,6 +48,7 @@ from src.python.modules.utils.lakebase_auth import (
     DEFAULT_LAKEBASE_BRANCH_ID,
     DEFAULT_LAKEBASE_ENDPOINT_ID,
     LakebaseTokenProvider,
+    ensure_active_sp_lakebase_role,
     resolve_lakebase_host,
 )
 from src.python.modules.utils.progress import iter_with_progress
@@ -209,6 +210,14 @@ def _collect_dict_rows(df: DataFrame) -> list[dict[str, Any]]:
     return [row.asDict(recursive=True) for row in df.collect()]
 
 
+def _ensure_active_sp_lakebase_role(options: TrainRankerPipelineOptions) -> None:
+    """Idempotently ensure the active Service Principal has a Lakebase Postgres role prior to warm-seeding."""
+    ensure_active_sp_lakebase_role(
+        project_id=options.lakebase_project_id,
+        branch_id=options.lakebase_branch_id,
+    )
+
+
 def _warm_seed_lakebase_if_configured(
     spark: SparkSession,
     config: RecommenderProjectConfig,
@@ -223,6 +232,7 @@ def _warm_seed_lakebase_if_configured(
         return
 
     logger.info("Beginning Lakebase warm-seeding and dimension sync on host '{}'...", resolved_pg_host)
+    _ensure_active_sp_lakebase_role(options)
     conn_spec = LakebaseConnectionSpec(
         lakebase_host=resolved_pg_host,
         database_name=options.lakebase_database,

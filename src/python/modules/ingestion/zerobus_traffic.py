@@ -18,6 +18,7 @@ from src.python.modules.ingestion.zerobus_client import (
     _TrackingAckCallback,
 )
 from src.python.modules.ingestion.zerobus_producer import (
+    DEFAULT_ZEROBUS_BATCH_DELAY_MS,
     DEFAULT_ZEROBUS_FLUSH_EVERY_BATCHES,
     DEFAULT_ZEROBUS_INGEST_CHUNK_SIZE,
     ZerobusBatchPublishOptions,
@@ -45,7 +46,7 @@ class ZerobusBatchRunConfig:
     num_batches: int
     batches_per_round: int = DEFAULT_ZEROBUS_BATCHES_PER_ROUND
     batch_size: int = DEFAULT_ZEROBUS_BATCH_SIZE
-    batch_delay_ms: int = 0
+    batch_delay_ms: int = DEFAULT_ZEROBUS_BATCH_DELAY_MS
     flush_every_batches: int = DEFAULT_ZEROBUS_FLUSH_EVERY_BATCHES
     ingest_chunk_size: int = DEFAULT_ZEROBUS_INGEST_CHUNK_SIZE
     stream_rotate_seconds: float = DEFAULT_ZEROBUS_STREAM_ROTATE_SECONDS

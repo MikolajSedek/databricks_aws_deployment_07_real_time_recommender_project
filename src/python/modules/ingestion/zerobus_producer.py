@@ -22,6 +22,7 @@ from src.python.modules.ingestion.zerobus_client import (
 from src.python.modules.utils.progress import ProgressTracker
 
 DEFAULT_ZEROBUS_INGEST_CHUNK_SIZE: int = 500
+DEFAULT_ZEROBUS_BATCH_DELAY_MS: int = 5_000
 DEFAULT_ZEROBUS_FLUSH_EVERY_BATCHES: int = 10_000
 MS_PER_SECOND: float = 1000.0
 
@@ -285,6 +286,7 @@ from src.python.modules.ingestion.zerobus_traffic import (  # noqa: E402
 
 __all__ = [
     "DEFAULT_DELTA_BATCH_SIZE",
+    "DEFAULT_ZEROBUS_BATCH_DELAY_MS",
     "DEFAULT_ZEROBUS_BATCHES_PER_ROUND",
     "DEFAULT_ZEROBUS_BATCH_SIZE",
     "DEFAULT_ZEROBUS_CLIENT_ID_KEY",

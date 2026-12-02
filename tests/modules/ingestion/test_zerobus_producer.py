@@ -10,6 +10,7 @@ from pytest_mock import MockerFixture
 
 from src.python.modules.ingestion.catalog_generator import generate_product_catalog, generate_user_personas
 from src.python.modules.ingestion.zerobus_producer import (
+    DEFAULT_ZEROBUS_BATCH_DELAY_MS,
     ZerobusBatchPublishOptions,
     ZerobusBatchRunConfig,
     ZerobusClientOptions,
@@ -150,6 +151,45 @@ def test_publish_batches_via_zerobus_flushes_periodically_and_coalesces_chunks(
     fake_stream.close.assert_called_once()
 
 
+def test_publish_batches_via_zerobus_sleeps_5s_per_batch_by_default(
+    sample_event_batch: list[dict[str, Any]],
+    mocker: MockerFixture,
+) -> None:
+    """Verify 5-second batch delay default sleeps 5.0s after each batch and sends batches immediately."""
+    assert DEFAULT_ZEROBUS_BATCH_DELAY_MS == 5_000
+    assert ZerobusBatchRunConfig(num_batches=3).batch_delay_ms == 5_000
+
+    fake_stream = mocker.MagicMock()
+    wire_chunk_sizes: list[int] = []
+
+    def _factory(_table: str, callback: Any) -> Any:
+        def _ingest_batch(records: list[dict[str, Any]]) -> None:
+            wire_chunk_sizes.append(len(records))
+            for rec in records:
+                callback.on_ack(rec["event_id"])
+
+        fake_stream.ingest_records_offset.side_effect = _ingest_batch
+        return fake_stream
+
+    sleep_mock = mocker.patch("src.python.modules.ingestion.zerobus_producer.time.sleep")
+    batches = [sample_event_batch[:2], sample_event_batch[2:4], sample_event_batch[4:]]
+    stats = publish_batches_via_zerobus(
+        batches=batches,
+        target_table_fqn="recommender_dev.bronze.raw_user_events",
+        publish=ZerobusBatchPublishOptions(
+            batch_delay_ms=DEFAULT_ZEROBUS_BATCH_DELAY_MS,
+            flush_every_batches=1,
+            ingest_chunk_size=500,
+        ),
+        client=ZerobusClientOptions(stream_factory=_factory),
+    )
+    assert stats.batches_published == 3
+    assert stats.enqueued_count == 5
+    assert wire_chunk_sizes == [2, 2, 1]
+    assert fake_stream.flush.call_count == 3
+    assert sleep_mock.call_args_list == [mocker.call(5.0), mocker.call(5.0), mocker.call(5.0)]
+
+
 def test_publish_events_via_zerobus_supports_legacy_ingest_record_and_sdk_factory(
     sample_event_batch: list[dict[str, Any]],
     mocker: MockerFixture,
@@ -223,6 +263,56 @@ def test_publish_events_via_zerobus_requires_runtime_env_vars(
             "recommender_dev.bronze.raw_user_events",
             client=ZerobusClientOptions(workspace_client=SimpleNamespace(config=SimpleNamespace(host=""))),
         )
+
+
+def test_resolve_zerobus_settings_discovers_region_from_metastore_summary(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    """Verify Zerobus endpoint auto-discovery falls back to metastores.summary().region when region is omitted."""
+    monkeypatch.delenv("ZEROBUS_SERVER_ENDPOINT", raising=False)
+    monkeypatch.delenv("ZEROBUS_REGION", raising=False)
+    monkeypatch.delenv("DATABRICKS_HOST", raising=False)
+    monkeypatch.delenv("DATABRICKS_WORKSPACE_URL", raising=False)
+    fake_client = mocker.MagicMock()
+    fake_client.config.host = "https://dbc-example.cloud.databricks.com"
+    fake_client.get_workspace_id.return_value = 1234567890123456
+    fake_client.metastores.summary.return_value = SimpleNamespace(region="eu-central-1")
+
+    settings = resolve_zerobus_settings(
+        ZerobusClientOptions(
+            secret_scope="recommender-zerobus-dev",  # pragma: allowlist secret
+            workspace_client=fake_client,
+            secret_reader=lambda _s, key: "sp-id" if key == "client_id" else "sp-secret",
+        )
+    )
+    assert settings.server_endpoint == "https://1234567890123456.zerobus.eu-central-1.cloud.databricks.com"
+    assert settings.workspace_url == "https://dbc-example.cloud.databricks.com"
+
+
+def test_resolve_zerobus_settings_prefers_spark_workspace_url_over_shard_host(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    """Verify spark.databricks.workspaceUrl overrides shard-level WorkspaceClient().config.host."""
+    for env_key in ("ZEROBUS_SERVER_ENDPOINT", "ZEROBUS_REGION", "DATABRICKS_HOST", "DATABRICKS_WORKSPACE_URL"):
+        monkeypatch.delenv(env_key, raising=False)
+    fake_client = mocker.MagicMock()
+    fake_client.config.host = "https://region-shard.cloud.databricks.com"
+    fake_client.get_workspace_id.return_value = 1234567890123456
+    fake_client.metastores.summary.return_value = SimpleNamespace(region="eu-central-1")
+    fake_spark = mocker.MagicMock()
+    fake_spark.conf.get.return_value = "dbc-example-0001.cloud.databricks.com"
+
+    settings = resolve_zerobus_settings(
+        ZerobusClientOptions(
+            secret_scope="recommender-zerobus-dev",  # pragma: allowlist secret
+            workspace_client=fake_client,
+            spark=fake_spark,
+            secret_reader=lambda _s, key: "sp-id" if key == "client_id" else "sp-secret",
+        )
+    )
+    assert settings.workspace_url == "https://dbc-example-0001.cloud.databricks.com"
 
 
 def test_publish_events_via_delta_fallback_writes_and_handles_empty(

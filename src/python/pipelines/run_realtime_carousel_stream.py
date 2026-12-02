@@ -51,6 +51,7 @@ from src.python.modules.utils.lakebase_auth import (
     DEFAULT_LAKEBASE_BRANCH_ID,
     DEFAULT_LAKEBASE_ENDPOINT_ID,
     LakebaseTokenProvider,
+    ensure_active_sp_lakebase_role,
     resolve_lakebase_endpoint_ref,
     resolve_lakebase_host,
 )
@@ -210,7 +211,7 @@ def _start_foreachbatch_carousel_sink(
     conn_spec = LakebaseConnectionSpec(
         lakebase_host=options.lakebase_host,
         database_name=options.lakebase_database,
-        token_provider=LakebaseTokenProvider(),
+        token_provider=LakebaseTokenProvider(endpoint_resource_name=options.lakebase_endpoint_ref),
     )
 
     def _sink_batch(batch_df: DataFrame, batch_id: int) -> None:
@@ -284,7 +285,7 @@ def _run_warm_available_now_loop(
     config: RecommenderProjectConfig,
     options: CarouselStreamOptions,
 ) -> None:
-    """Continuously run `availableNow` cycles in one warm Serverless session whenever new Bronze commits arrive."""
+    """Continuously run `availableNow` cycles in one warm Spark session whenever new Bronze commits arrive."""
     disable_no_data_microbatches(spark)
     listener = attach_metrics_listener(spark)
     carousel_stream = _build_stateful_carousel_stream(
@@ -322,7 +323,7 @@ def _execute_stream_cli(
     config: RecommenderProjectConfig,
     options: CarouselStreamOptions,
 ) -> None:
-    """Run either the warm Serverless availableNow polling loop or a continuous processingTime stream."""
+    """Run either the warm availableNow polling loop (default) or a continuous processingTime stream."""
     if options.normalized_trigger_mode == TRIGGER_MODE_AVAILABLE_NOW:
         _run_warm_available_now_loop(spark, config, options)
         return
@@ -358,14 +359,29 @@ def _resolve_cli_sink_connection(spec: _CliSinkConnectionSpec) -> tuple[str | No
     return None, resolved_host
 
 
+def _ensure_stream_sp_lakebase_role(
+    resolved_endpoint: str | None,
+    lakebase_project_id: str | None,
+    lakebase_branch_id: str,
+) -> None:
+    """Idempotently ensure the active Service Principal has a Lakebase Postgres role before streaming."""
+    parts = (resolved_endpoint or "").split(".")
+    project_id = lakebase_project_id or (parts[0] if len(parts) == 3 else None)
+    branch_id = parts[1] if len(parts) == 3 else lakebase_branch_id
+    ensure_active_sp_lakebase_role(project_id=project_id, branch_id=branch_id)
+
+
 @click.command()
 @click.option("--catalog", default=resolve_default_catalog, show_default="RECOMMENDER_CATALOG or recommender_dev")
 @click.option(
     "--trigger-mode",
-    type=click.Choice([TRIGGER_MODE_PROCESSING_TIME, TRIGGER_MODE_AVAILABLE_NOW], case_sensitive=False),
-    default=TRIGGER_MODE_PROCESSING_TIME,
+    type=click.Choice([TRIGGER_MODE_AVAILABLE_NOW, TRIGGER_MODE_PROCESSING_TIME], case_sensitive=False),
+    default=TRIGGER_MODE_AVAILABLE_NOW,
     show_default=True,
-    help="Streaming trigger: 'processing_time' for Classic continuous micro-batch; 'available_now' for Serverless.",
+    help=(
+        "Streaming trigger: 'available_now' for .trigger(availableNow=True) (default); "
+        "'processing_time' for continuous micro-batch."
+    ),
 )
 @click.option("--trigger-seconds", default=2, type=int, show_default=True)
 @click.option(
@@ -400,7 +416,7 @@ def _resolve_cli_sink_connection(spec: _CliSinkConnectionSpec) -> tuple[str | No
     default=0,
     type=int,
     show_default=True,
-    help="Maximum availableNow polling cycles in warm Serverless mode (0 = run continuously until stopped).",
+    help="Maximum availableNow polling cycles in warm available_now mode (0 = run continuously until stopped).",
 )
 def main(  # noqa: PLR0913
     catalog: str,
@@ -433,6 +449,7 @@ def main(  # noqa: PLR0913
             lakebase_host=lakebase_host,
         )
     )
+    _ensure_stream_sp_lakebase_role(resolved_endpoint, lakebase_project_id, lakebase_branch_id)
     spark = SparkSession.getActiveSession() or SparkSession.builder.appName("realtime_carousel_stream").getOrCreate()
     logger.info(
         "Starting real-time carousel stream CLI (mode={}, trigger_mode={}, endpoint={}, host={}, catalog={})",
