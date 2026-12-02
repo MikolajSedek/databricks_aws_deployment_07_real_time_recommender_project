@@ -107,9 +107,20 @@ export BUNDLE_VAR_deploy_service_principal_id="<your-deploy-sp-application-uuid>
 
 ### Step 0 — Prerequisites
 
-1. **Databricks Workspace on AWS** with Unity Catalog enabled, spoke VPC Security Group egress opened on TCP port `5432` for Lakebase Postgres writes, and an existing target catalog configured with an explicit **AWS S3 `MANAGED LOCATION`** (required by Databricks Zerobus Ingest; e.g., `data_engineering_dev` in `dev`).
-2. **Databricks Service Principal** (OAuth M2M Application UUID supplied via `BUNDLE_VAR_deploy_service_principal_id`) assigned to the workspace with catalog/schema privileges (or bootstrap grants applied by a metastore/catalog admin using [`sql/01_unity_catalog_ddls_and_grants.sql`](sql/01_unity_catalog_ddls_and_grants.sql)).
-3. **Local Toolchain**:
+1. **Databricks Workspace on AWS** with Unity Catalog enabled and an existing target catalog configured with an explicit **AWS S3 `MANAGED LOCATION`** (required by Databricks Zerobus Ingest; e.g., `data_engineering_dev` in `dev`).
+2. **AWS Hub-and-Spoke Networking with Egress Firewall** *(required if your Databricks AWS workspace uses a Hub-and-Spoke VPC topology with an egress firewall such as AWS Network Firewall)*:
+   - **Allow outbound TCP port `5432` egress** (spoke VPC Security Group, NACL, and Hub firewall rules) so classic job and Structured Streaming clusters can write to Databricks Lakebase Postgres.
+   - **Add the following wildcard FQDNs to your firewall FQDN whitelist** (replacing `<your-region>` with your AWS region, e.g., `eu-central-1` or `us-east-1`):
+     ```json
+     [
+       ".database.<your-region>.cloud.databricks.com",
+       ".zerobus.<your-region>.cloud.databricks.com"
+     ]
+     ```
+     - `".database.<your-region>.cloud.databricks.com"` — enables Lakebase Postgres 17 connections (warm-seeding and native Structured Streaming sink).
+     - `".zerobus.<your-region>.cloud.databricks.com"` — enables Databricks Zerobus gRPC Ingest traffic from the producer job and WebUI test-event trigger.
+3. **Databricks Service Principal** (OAuth M2M Application UUID supplied via `BUNDLE_VAR_deploy_service_principal_id`) assigned to the workspace with catalog/schema privileges (or bootstrap grants applied by a metastore/catalog admin using [`sql/01_unity_catalog_ddls_and_grants.sql`](sql/01_unity_catalog_ddls_and_grants.sql)).
+4. **Local Toolchain**:
    - Python `>= 3.11` (recommended `3.12`) and [`uv`](https://docs.astral.sh/uv/)
    - Eclipse Temurin **JDK 17** (for running local PySpark unit tests)
    - Modern **Databricks CLI** (`>= 0.240`) authenticated with a named profile (e.g. `dev`):
